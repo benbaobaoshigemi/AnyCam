@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "anycam"
 version = "1.2.0"
-description = "GPU camera colour engines (Fujifilm X100VI, Leica M9 / M10-R / M Typ 240, ARRI LogC3) for any RAW + Adobe Standard DCP"
+description = "GPU camera colour engines (Fujifilm X100VI, Leica M9 / M10-R / M Typ 240, ARRI LogC3, OPPO Master Mode) for any RAW + Adobe Standard DCP"
 requires-python = ">=3.10"
 dependencies = ["numpy", "torch", "rawpy", "tifffile", "pillow", "threadpoolctl"]
 

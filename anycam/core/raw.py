@@ -135,3 +135,14 @@ def orient_np(img: np.ndarray, flip: int) -> np.ndarray:
     if flip == 6:
         return np.ascontiguousarray(np.rot90(img, 3, (0, 1)))
     return img
+
+
+def unorient_np(img: np.ndarray, flip: int) -> np.ndarray:
+    """Inverse of orient_np: back to sensor orientation."""
+    if flip == 3:
+        return np.ascontiguousarray(np.rot90(img, 2, (0, 1)))
+    if flip in (5, 8):
+        return np.ascontiguousarray(np.rot90(img, 3, (0, 1)))
+    if flip == 6:
+        return np.ascontiguousarray(np.rot90(img, 1, (0, 1)))
+    return img

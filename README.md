@@ -16,6 +16,7 @@ AnyCam 不去模仿结果，而是替这条管线准备它认得的输入：先�
 - **徕卡 M9**：这台 CCD 机身的色彩与黑白，以及它自己的自动白平衡。
 - **徕卡 M10-R**：对比度、饱和度的各档与黑白。
 - **徕卡 M (Typ 240)**：三种胶片模式，以及它自己的自动白平衡。
+- **OPPO Find X9 Ultra 大师模式**：23 mm 主摄色彩矩阵与编码曲线、场景自适应 6 槽 LMT、影调／饱和度／冷暖／青品调节、HDRTransform（含 Ultra HDR 增益图与 HLG 直出）。
 - **ARRI LogC3**：没有「目标相机」时的另一种接法——把画面送进 ARRI 电影机的 LogC3，再套 ARRI 的风格与显示变换，可出 SDR 或 HDR。
 
 同样的方法可以接上更多相机，只要拿得到那台相机的成像管线和它的 Adobe Standard 配置文件。
@@ -32,6 +33,7 @@ AnyCam 不去模仿结果，而是替这条管线准备它认得的输入：先�
 
 - `docs/双DCP对消变换.md`：相机之间换算 RAW 的原理、成立条件与示例。
 - `docs/单DCP转移变换.md`：为什么 Adobe Standard 可以单独信任，以及送进公开色彩空间的方法。
+- `docs/散景.md`：`--bokeh`，用 Depth Pro 2 的深度在线性光上做渐进景深、口径蚀与光斑。
 
 仓库不附带任何厂商原始文件或 Adobe 文件，所需的 Adobe 配置文件在你本机读取。`assets/` 里的数据全都是魔法小天使半夜告诉我的。
 
@@ -49,4 +51,4 @@ AnyCam 不去模仿结果，而是替这条管线准备它认得的输入：先�
 python run_anycam.py m240p --raw 你的照片.dng --dcp "你的相机 Adobe Standard.dcp" --wb auto --out out.jpg
 ```
 
-把 `m240p` 换成 `fuji`、`m9`、`m10r` 或 `arri` 就是别的相机；每台相机的全部选项见 `python run_anycam.py <子命令> --help`。
+把 `m240p` 换成 `fuji`、`m9`、`m10r`、`oppo` 或 `arri` 就是别的相机；每台相机的全部选项见 `python run_anycam.py <子命令> --help`。

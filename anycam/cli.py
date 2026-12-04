@@ -1,4 +1,4 @@
-"""AnyCam command line: anycam {fuji,m9,m10r,m240p,arri} --raw RAW --dcp DCP [options]."""
+"""AnyCam command line: anycam {fuji,m9,m10r,m240p,arri,oppo} --raw RAW --dcp DCP [options]."""
 import argparse
 import time
 from pathlib import Path
@@ -6,20 +6,33 @@ from pathlib import Path
 from .core.dcp import DcpProfile
 from .core.denoise import DENOISE_LEVELS, denoise_np
 from .core.gpu import device_name, resolve_device
-from .core.output import OUT_SPACES, save_output, save_png16_cicp
+from .core.output import OUT_SPACES, build_p3_icc, save_output, save_png16_cicp, save_uhdr_jpeg
+from .core.bokeh import LENSES, LOOKS, at_aperture
 from .core.raw import load_raw, orient_np
 
 
-def _common(p: argparse.ArgumentParser, raw_required: bool = True) -> None:
+def _common(p: argparse.ArgumentParser, raw_required: bool = True, default_out_space: str | None = "srgb") -> None:
     g = p.add_argument_group("input / output")
     g.add_argument("--raw", type=Path, required=raw_required, help="Input RAW (.DNG, .RAF, .ARW, .CR3, .NEF, ...)")
     g.add_argument("--dcp", type=Path, required=raw_required, help="Adobe Standard .dcp of the camera that shot the RAW")
     g.add_argument("--out", "-o", type=Path, help="Output image (.png, .jpg, .tif = 16-bit); default next to the RAW")
-    g.add_argument("--out-space", choices=OUT_SPACES, default="srgb", help="Output colour space (default: srgb)")
+    g.add_argument("--out-space", choices=OUT_SPACES, default=default_out_space,
+                   help=f"Output colour space (default: {default_out_space or 'auto'})")
     g = p.add_argument_group("processing")
     g.add_argument("--ev", type=float, default=0.0, help="Exposure compensation in EV (default: 0)")
     g.add_argument("--denoise", choices=DENOISE_LEVELS, default="off",
                    help="Noise-adaptive RAW denoise before the engine: luma bilateral + strong chroma (default: off)")
+    g = p.add_argument_group("bokeh (depth of field in linear light, before the engine)")
+    g.add_argument("--bokeh", choices=["off"] + list(LOOKS), default="off",
+                   help="Aperture character: " + "; ".join(f"{k} = {v.label}" for k, v in LOOKS.items()))
+    g.add_argument("--bokeh-lens", choices=list(LENSES), default="50",
+                   help="Virtual lens, full-frame equivalent mm: " + ", ".join(f"{k} = {v.label}" for k, v in LENSES.items()) + " (default: 50); summilux, swirl, soft and stf are lenses of their own")
+    g.add_argument("--bokeh-fnum", type=float, default=None,
+                   help="Aperture of the virtual lens, any f-number from 0.7 to 22, e.g. 1.0 (default: the lens's own)")
+    g.add_argument("--bokeh-depth", default="l",
+                   help="Depth source: Depth Pro 2 size s / b / l / h (weights in $ANYCAM_DEPTH_DIR), or a metric depth .npy in metres, upright")
+    g.add_argument("--bokeh-focus", type=float, default=None, help="Focus distance in metres (default: where the frame is sharpest)")
+    g = p.add_argument_group("processing (cont.)")
     g.add_argument("--no-hsm", action="store_true", help="Skip HueSatMap alignment (ForwardMatrix only)")
     g.add_argument("--half-size", action="store_true", help="Half-resolution demosaic for fast preview")
     g.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto", help="Compute device (default: auto = CUDA when available)")
@@ -30,9 +43,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="anycam",
-        description="AnyCam: GPU camera colour engines (Fujifilm X100VI, Leica M9 / M10-R / M (Typ 240)) for any RAW + Adobe Standard DCP.",
+        description="AnyCam: GPU camera colour engines (Fujifilm X100VI, Leica M9 / M10-R / M (Typ 240), ARRI LogC3, OPPO Master) for any RAW + Adobe Standard DCP.",
     )
-    sub = p.add_subparsers(dest="engine", required=True, metavar="{fuji,m9,m10r,m240p,arri}")
+    sub = p.add_subparsers(dest="engine", required=True, metavar="{fuji,m9,m10r,m240p,arri,oppo}")
 
     f = sub.add_parser("fuji", help="Fujifilm X100VI film simulations (20 films) + film grain")
     _common(f, raw_required=False)
@@ -93,6 +106,21 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--list-looks", action="store_true", help="List the Look Library and exit")
     g.add_argument("--display", choices=["sdr", "hdr"], default="sdr",
                    help="sdr: K1S1 Rec.709 -> --out-space; hdr: PQ 2000 nit P3 D65, 16-bit PNG with cICP (default: sdr)")
+
+    o = sub.add_parser("oppo", help="OPPO Find X9 Ultra Master Mode colour pipeline + HDRTransform GainMap (Ultra HDR)")
+    _common(o, default_out_space=None)
+    g = o.add_argument_group("OPPO Master Mode")
+    g.add_argument("--wb", default="camera", help="camera (RAW WB, default) or <CCT>[K][,<Duv>] e.g. 5200K or 5200K,-0.002")
+    g.add_argument("--look", choices=["x9u", "x8u", "x7u"], default="x9u",
+                   help="Master LMT set: x9u (default, with tone/saturation/warmth/tint), x8u (Find X8 Ultra stock LMTs), x7u (Find X7 Ultra master look)")
+    g.add_argument("--lmt", default="auto", help="auto (TriggerBIN scene-adaptive LMTLut0..5, default) or 0..5")
+    g.add_argument("--tone", type=float, default=0.0, help="Master tone -100 .. +100 (default: 0)")
+    g.add_argument("--saturation", type=float, default=0.0, help="Master saturation -100 .. +100 (default: 0)")
+    g.add_argument("--warmth", type=float, default=0.0, help="Master warmth (cool/warm) -100 .. +100 (default: 0)")
+    g.add_argument("--tint", type=float, default=0.0, help="Master tint (cyan/magenta) -100 .. +100 (default: 0)")
+    g.add_argument("--lux", type=float, default=200.0, help="Scene lux index for CCM & >280 chroma blend (default: 200)")
+    g.add_argument("--display", choices=["uhdr", "sdr", "hdr"], default=None,
+                   help="uhdr: Display P3 JPEG + GainMap (default for .jpg); sdr: --out-space (default for .png/.tif); hdr: 16-bit HLG P3 PNG with cICP")
     return p
 
 
@@ -203,7 +231,26 @@ def run_arri(args, frame, dev):
     return out, desc, f"arri_{args.look or 'k1s1'}_{args.display}"
 
 
-RUNNERS = {"fuji": run_fuji, "m9": run_m9, "m10r": run_m10r, "m240p": run_m240p, "arri": run_arri}
+def run_oppo(args, frame, dev):
+    from .engines import oppo
+
+    src = DcpProfile(args.dcp)
+    look = oppo.decode_oppo_bin(dcp_hint=args.dcp)
+    k = oppo.exposure(frame, src, look, args.ev)
+    wb = oppo.solve_wb(src, frame.neutral, args.wb, look)
+    out, gm, info = oppo.render(
+        frame.cam_rgb, src, look, wb, k, flip=frame.flip, lux=args.lux, look_name=args.look, lmt_mode=args.lmt,
+        tone=args.tone, saturation=args.saturation, warmth=args.warmth, tint=args.tint,
+        display=args.display, use_hsm=not args.no_hsm, out_space=args.out_space, device=args.device,
+    )
+    lmt_tag = args.lmt if args.lmt != "auto" else "auto"
+    desc = (f"look={args.look} wb={wb['mode']} CCT={info['cct_ccm']:.0f}K lux={info['lux']:.0f} lmt={lmt_tag}({info['lmt_weights']}) "
+            f"display={args.display}")
+    tag = f"oppo_{args.look}_{args.wb}_lmt{lmt_tag}_{args.display}"
+    return (out, gm), desc, tag
+
+
+RUNNERS = {"fuji": run_fuji, "m9": run_m9, "m10r": run_m10r, "m240p": run_m240p, "arri": run_arri, "oppo": run_oppo}
 
 
 def main(argv=None) -> int:
@@ -233,23 +280,72 @@ def main(argv=None) -> int:
         if args.display == "hdr" and args.out_space != "srgb":
             parser.error("arri: --out-space applies to --display sdr only (HDR is PQ P3 D65)")
 
+    if args.engine == "oppo":
+        if args.display is None:
+            ext = args.out.suffix.lower() if args.out else ".jpg"
+            args.display = "sdr" if ext in (".png", ".tif", ".tiff") else "uhdr"
+        if args.out_space is None:
+            args.out_space = "srgb" if args.display == "sdr" else "p3"
+        if args.display == "uhdr":
+            if args.out_space == "adobe":
+                parser.error("oppo: --display uhdr supports --out-space p3 or srgb")
+            if args.out and args.out.suffix.lower() not in (".jpg", ".jpeg"):
+                parser.error("oppo: --display uhdr output must be .jpg or .jpeg")
+        elif args.display == "hdr":
+            if args.out_space != "p3":
+                parser.error("oppo: --display hdr outputs HLG Display P3 only")
+            if args.out and args.out.suffix.lower() != ".png":
+                parser.error("oppo: --display hdr output must be .png")
+
     dev = resolve_device(args.device)
     t0 = time.perf_counter()
     frame = load_raw(args.raw, half_size=args.half_size)
     t_raw = time.perf_counter()
     frame.cam_rgb = denoise_np(frame.cam_rgb, args.denoise, dev)
     t_dn = time.perf_counter()
-    out, desc, tag = RUNNERS[args.engine](args, frame, dev)
+    if args.bokeh != "off":
+        try:
+            at_aperture(LOOKS[args.bokeh], LENSES[args.bokeh_lens], args.bokeh_fnum)
+        except ValueError as e:
+            raise SystemExit(f"--bokeh-fnum: {e}")
+        from .core import bokeh as _bokeh
+        import numpy as _np
+        from .core.depth import read_focal_35mm
+        photo_focal = read_focal_35mm(args.raw)
+        if args.bokeh_depth.lower() in ("s", "b", "l", "h"):
+            from .core.depth import estimate_depth
+            from .core.raw import orient_np as _orient
+            focal = photo_focal or 23.0
+            depth_m = estimate_depth(_orient(frame.cam_rgb, frame.flip), frame.wb, focal, args.bokeh_depth.lower(), dev)
+        else:
+            depth_m = _np.load(args.bokeh_depth)
+        frame.cam_rgb, binfo = _bokeh.apply(frame.cam_rgb, frame.flip, frame.wb, depth_m, args.bokeh,
+                                            args.bokeh_lens, args.bokeh_focus, dev, args.bokeh_fnum, photo_focal)
+        print(f"[bokeh] {args.bokeh} {binfo['lens']} focus={binfo['focus_m']:.2f}m coc={binfo['coc_range'][0]:.0f}..{binfo['coc_range'][1]:.0f}px")
+    t_bk = time.perf_counter()
+    res, desc, tag = RUNNERS[args.engine](args, frame, dev)
+    if args.engine == "oppo":
+        out, gm = res
+    else:
+        out, gm = res, None
     t_eng = time.perf_counter()
-    out_path = args.out or args.raw.with_name(f"{args.raw.stem}_{tag}.png")
+    default_ext = ".jpg" if (args.engine == "oppo" and args.display == "uhdr") else ".png"
+    out_path = args.out or args.raw.with_name(f"{args.raw.stem}_{tag}{default_ext}")
     if args.engine == "arri" and args.display == "hdr":
         save_png16_cicp(out, out_path, primaries=12, transfer=16)  # Display P3 (SMPTE EG 432-1) + PQ
+    elif args.engine == "oppo" and args.display == "hdr":
+        save_png16_cicp(out, out_path, primaries=12, transfer=18)  # Display P3 + HLG
+    elif args.engine == "oppo" and args.display == "uhdr":
+        from .engines import oppo
+        icc = build_p3_icc() if args.out_space == "p3" else None
+        save_uhdr_jpeg(out, gm, out_path, gain_map_max=oppo.GAIN_MAP_MAX_LOG2, icc_profile=icc)
     else:
-        save_output(out, out_path)
+        icc = build_p3_icc() if (args.engine == "oppo" and args.out_space == "p3") else None
+        save_output(out, out_path, icc_profile=icc)
     t_save = time.perf_counter()
 
     H, W = out.shape[:2]
     print(f"[anycam {args.engine}] {W}x{H} | {desc} | denoise={args.denoise} | space={args.out_space} | device={device_name(dev)}")
-    print(f"  timing: raw={t_raw - t0:.3f}s denoise={t_dn - t_raw:.3f}s engine={t_eng - t_dn:.3f}s "
+    print(f"  timing: raw={t_raw - t0:.3f}s denoise={t_dn - t_raw:.3f}s bokeh={t_bk - t_dn:.3f}s engine={t_eng - t_bk:.3f}s "
           f"save={t_save - t_eng:.3f}s total={t_save - t0:.3f}s -> {out_path}")
     return 0

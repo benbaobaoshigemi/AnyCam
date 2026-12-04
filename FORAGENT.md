@@ -52,6 +52,7 @@ AnyCam 不附带任何 Adobe 文件。每个引擎都需要两份 Adobe Standard
 | `m9` | `M9 Digital Camera Adobe Standard.dcp` |
 | `m10r` | `LEICA M10-R Adobe Standard.dcp` |
 | `m240p` | `LEICA M (Typ 240) Adobe Standard.dcp` |
+| `oppo` | `OPPO Find X9 Ultra wide camera 23mm f1.5 Adobe Standard.dcp` |
 | `arri` | 不需要（只用源相机的） |
 
 获取方式：安装免费的 **Adobe DNG Converter**（https://helpx.adobe.com/camera-raw/using/adobe-dng-converter.html），或 Lightroom / Camera Raw。X100VI 的配置文件需要 2024 年以后的版本。安装后配置文件位于：
@@ -102,6 +103,7 @@ python run_anycam.py fuji  --raw X.dng --dcp S.dcp --film classic_neg --out out.
 python run_anycam.py m9    --raw X.dng --dcp S.dcp --wb auto --out out.jpg
 python run_anycam.py m10r  --raw X.dng --dcp S.dcp --wb camera --out out.jpg
 python run_anycam.py m240p --raw X.dng --dcp S.dcp --mode vivid --wb auto --out out.jpg
+python run_anycam.py oppo  --raw X.dng --dcp S.dcp --out out.jpg
 ```
 
 查看每个引擎的全部挡位：`python run_anycam.py <子命令> --help`；富士的胶片名：`python run_anycam.py fuji --list-films`。
