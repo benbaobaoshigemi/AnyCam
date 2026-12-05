@@ -7,9 +7,8 @@ is camera calibrated, so the ARRI side is published maths and ARRI's own 3D LUTs
      sdr  ARRI_LogC3-to-Gamma24_Rec709_D65-Classic (K1S1), BT.1886 decoded, then the chosen --out-space
      hdr  ARRI_LogC3-to-St2084_2K_P3-D65_DW203_v2 (PQ, 2000 nit peak, diffuse white 203 nit), written as-is
 
-Exposure: the DNG's BaselineExposure is relative to the Adobe reference render's zero point (dng_render.cpp):
-raw x -> (x - black) / (2^-BE - black) with black = Shadows 5 x 0.001, then the ACR3 default tone curve, whose
-output 0.18 (display mid grey) sits at input 0.0941414. That raw value is placed at LogC3's 18 % grey = 0.18.
+Exposure: source 18% grey (ACR3 0.0941414 * 2^-BE_src) is mapped linearly to LogC3's 18% grey = 0.18
+across both positive and negative BaselineExposure values, matching OmniCam-Muse.
 
 The ARRI LUTs are not shipped: --arri-dir (or ANYCAM_ARRI_DIR) points at a folder holding LUTs/ (ARRI LogC3 LUT
 Package) and LookLibrary/ (ARRI Look Library LogC3, log-to-log 3D LUTs), both from arri.com.
@@ -25,7 +24,7 @@ from ..core.color import PROPHOTO_TO_XYZ, SRGB_TO_XYZ, XYZ_D50, XYZ_D65, cat_bra
 from ..core.dcp import DcpProfile
 from ..core.gpu import apply_hsm_t, as_t, map_pixels, resolve_device
 from ..core.output import encode_from_srgb_t, srgb_oetf_t
-from ..core.raw import RawFrame
+from ..core.raw import RawFrame, scene_exposure
 
 XYZ_TO_AWG3 = np.array([[1.789066, -0.482534, -0.200076],
                         [-0.639849, 1.396400, 0.194432],
@@ -94,11 +93,8 @@ def logc3_t(x: torch.Tensor) -> torch.Tensor:
 
 
 def exposure(frame: RawFrame, src: DcpProfile, ev: float) -> float:
-    """Scene gain putting the Adobe reference render's display mid grey at 0.18."""
-    be = frame.raw_base_ev(raf_input_scale=True) + src.baseline_ev
-    white = 2.0 ** -max(0.0, be)
-    x_grey = ACR_BLACK + ACR3_GREY_IN * (white - ACR_BLACK)
-    return float(2.0 ** ev * 0.18 / x_grey)
+    """Scene gain putting the source's 18% grey at LogC3's 0.18."""
+    return scene_exposure(frame, src.baseline_ev, ev)
 
 
 def pq_eotf_t(e: torch.Tensor) -> torch.Tensor:

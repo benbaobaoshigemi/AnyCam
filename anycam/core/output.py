@@ -10,7 +10,7 @@ import torch
 from PIL import Image
 import tifffile
 
-from .color import ADOBE_GAMMA, P3_TO_XYZ, SRGB_TO_ADOBE, SRGB_TO_P3, XYZ_D50, XYZ_D65, cat_bradford
+from .color import ADOBE_GAMMA, ADOBE_TO_XYZ, P3_TO_XYZ, SRGB_TO_ADOBE, SRGB_TO_P3, XYZ_D50, XYZ_D65, cat_bradford
 from .gpu import as_t
 
 OUT_SPACES = ("srgb", "p3", "adobe")
@@ -85,9 +85,8 @@ def save_output(img: np.ndarray, out_path: Path, *, icc_profile: bytes | None = 
         raise ValueError(f"Unsupported output extension '{ext}' (use .png, .jpg or .tif)")
 
 
-@lru_cache(maxsize=1)
-def build_p3_icc() -> bytes:
-    """Build a standard ICC v2 Display P3 profile (D65 adapted to D50 PCS, sRGB TRC)."""
+def _build_rgb_icc(desc: str, prim_to_xyz_d65: np.ndarray, trc_lin: np.ndarray) -> bytes:
+    """Build a standard ICC v2 RGB profile (D65 adapted to D50 PCS)."""
     def s15f16(v: float) -> int:
         return int(round(v * 65536.0))
 
@@ -101,15 +100,11 @@ def build_p3_icc() -> bytes:
         body += b"\x00" * 67
         return body
 
-    # Chromatically adapt Display P3 primaries (D65) -> D50 PCS
-    m_pcs = cat_bradford(XYZ_D65, XYZ_D50) @ P3_TO_XYZ
-    n_trc = 1024
-    x = np.linspace(0.0, 1.0, n_trc)
-    lin = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
-    curv = b"curv\x00\x00\x00\x00" + struct.pack(">I", n_trc) + np.round(lin * 65535.0).astype(">u2").tobytes()
+    m_pcs = cat_bradford(XYZ_D65, XYZ_D50) @ prim_to_xyz_d65
+    curv = b"curv\x00\x00\x00\x00" + struct.pack(">I", len(trc_lin)) + np.round(trc_lin * 65535.0).astype(">u2").tobytes()
 
     tags_raw = [
-        (b"desc", desc_tag("Display P3")),
+        (b"desc", desc_tag(desc)),
         (b"wtpt", xyz_tag(XYZ_D50)),
         (b"rXYZ", xyz_tag(m_pcs[:, 0])),
         (b"gXYZ", xyz_tag(m_pcs[:, 1])),
@@ -119,7 +114,6 @@ def build_p3_icc() -> bytes:
         (b"bTRC", curv),
         (b"cprt", b"text\x00\x00\x00\x00Public Domain\x00"),
     ]
-    # Header (128 bytes) + tag count (4) + tag table (12 * n)
     data_off = 128 + 4 + 12 * len(tags_raw)
     table = bytearray()
     bodies = bytearray()
@@ -138,6 +132,21 @@ def build_p3_icc() -> bytes:
     struct.pack_into(">4s4sII", header, 36, b"acsp", b"none", 0, 0)
     struct.pack_into(">3i", header, 68, s15f16(XYZ_D50[0]), s15f16(XYZ_D50[1]), s15f16(XYZ_D50[2]))
     return bytes(header) + struct.pack(">I", len(tags_raw)) + bytes(table) + bytes(bodies)
+
+
+@lru_cache(maxsize=1)
+def build_p3_icc() -> bytes:
+    """Build a standard ICC v2 Display P3 profile (D65 adapted to D50 PCS, sRGB TRC)."""
+    x = np.linspace(0.0, 1.0, 1024)
+    lin = np.where(x <= 0.04045, x / 12.92, ((x + 0.055) / 1.055) ** 2.4)
+    return _build_rgb_icc("Display P3", P3_TO_XYZ, lin)
+
+
+@lru_cache(maxsize=1)
+def build_adobe_icc() -> bytes:
+    """Build a standard ICC v2 Adobe RGB (1998) profile (D65 adapted to D50 PCS, 563/256 gamma)."""
+    x = np.linspace(0.0, 1.0, 1024)
+    return _build_rgb_icc("Adobe RGB (1998)", ADOBE_TO_XYZ, x ** ADOBE_GAMMA)
 
 
 def _jpeg_insert_segments(jpeg_bytes: bytes, segments: list[tuple[int, bytes]]) -> bytes:

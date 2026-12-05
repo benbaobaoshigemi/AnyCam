@@ -7,6 +7,7 @@ Single-DCP colorimetric transfer:
 import hashlib
 import json
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -17,7 +18,7 @@ from ..core.color import BRADFORD, BRADFORD_INV, P3_TO_XYZ, PROPHOTO_TO_XYZ, SRG
 from ..core.dcp import DcpProfile
 from ..core.gpu import apply_hsm_t, as_t, map_pixels, resolve_device
 from ..core.output import encode_from_srgb_t, srgb_oetf_t
-from ..core.raw import RawFrame, orient_np
+from ..core.raw import RawFrame, orient_np, scene_exposure
 from .film_model import FilmOptions, FotuData, PreparedFilm, load_fotufilm_data
 from .film_spatial import FRAMES, apply_grain_to_code_gpu, apply_halation_gpu
 
@@ -101,11 +102,9 @@ def get_lattice(data: FotuData, prepared: PreparedFilm, cache: bool = True) -> n
 
 def exposure(frame: RawFrame, src: DcpProfile, ev: float) -> tuple[float, float]:
     """(k_scene: RealSensor 18% grey -> 0.18 ProPhoto D50, pp_clip: neutral white level in scene units)."""
-    be = frame.raw_base_ev(raf_input_scale=True) + src.baseline_ev
-    white = 2.0 ** -max(0.0, be)
-    k0 = 0.18 / (ACR3_GREY_IN * white)
-    k_scene = float((2.0 ** ev) * k0)
-    return k_scene, k_scene
+    k_scene = scene_exposure(frame, src.baseline_ev, ev)
+    pp_clip = k_scene / max(1.0, float(np.max(frame.neutral)))
+    return k_scene, pp_clip
 
 
 def render(cam_rgb: np.ndarray, src: DcpProfile, neutral: np.ndarray, k_scene: float, pp_clip: float,
@@ -142,7 +141,10 @@ def render(cam_rgb: np.ndarray, src: DcpProfile, neutral: np.ndarray, k_scene: f
         H, W, _ = pp_np.shape
 
         use_spatial = (halation and bool(np.any(prepared.stock.halation.matrix > 0))) or (grain and prepared.stock.grain.strength > 0.0)
-        if use_spatial and (H * W <= 80_000_000):
+        spatial_skipped = bool(use_spatial and (H * W > 80_000_000))
+        if spatial_skipped:
+            warnings.warn(f"film: image has {H * W} pixels (>80M); skipping halation and grain", RuntimeWarning)
+        if use_spatial and not spatial_skipped:
             pp_t = torch.from_numpy(np.ascontiguousarray(pp_np)).to(device=dev, dtype=torch.float32)
             if halation:
                 pp_t = apply_halation_gpu(pp_t, prepared, pp_clip, frame_size, light_boost)
@@ -174,4 +176,4 @@ def render(cam_rgb: np.ndarray, src: DcpProfile, neutral: np.ndarray, k_scene: f
                 return encode_from_srgb_t(srgb_oetf_t(lin_srgb), out_space, dev)
             out_np = map_pixels(pp_np, eval_lat, dev, chunk_pixels)
 
-    return out_np, {"cct": float(cct), "stock": prepared.stock.id}
+    return out_np, {"cct": float(cct), "stock": prepared.stock.id, "spatial_skipped": spatial_skipped}

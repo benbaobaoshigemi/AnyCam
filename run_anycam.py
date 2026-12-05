@@ -1,4 +1,4 @@
-"""AnyCam entry point: python run_anycam.py {fuji,m9,m10r,m240p} --raw RAW --dcp DCP [options]."""
+"""AnyCam entry point: python run_anycam.py {fuji,m9,m10r,m240p,x2d,film,arri,oppo} --raw RAW --dcp DCP [options]."""
 import sys
 from pathlib import Path
 

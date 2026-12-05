@@ -18,7 +18,7 @@ from ..core.color import BRADFORD, BRADFORD_INV, P3_TO_XYZ, XYZ_D50, XYZ_D65, cc
 from ..core.dcp import DcpProfile, find_adobe_standard
 from ..core.gpu import as_t, map_pixels, resolve_device
 from ..core.output import encode_from_srgb_t, srgb_oetf_t
-from ..core.raw import RawFrame
+from ..core.raw import RawFrame, scene_exposure
 
 DEFAULT_X2D_LOOK = Path(__file__).resolve().parent.parent.parent / "assets" / "x2d" / "hasselblad_x2d.bin"
 X2D_DCP = "Hasselblad 100-20-Coated6 Adobe Standard.dcp"
@@ -235,8 +235,7 @@ def _interp_anchors(anchors: list[tuple[float, np.ndarray]], t: float) -> np.nda
 
 def exposure(frame: RawFrame, src: DcpProfile, ev: float) -> float:
     """Scale mapping RealSensor 18% grey (ACR3 0.0941414 * 2^-src_base_ev) to 0.18 scene units."""
-    src_base_ev = frame.raw_base_ev(raf_input_scale=True) + src.baseline_ev
-    return float(2.0 ** (ev + src_base_ev) * (0.18 / ACR3_GREY_IN))
+    return scene_exposure(frame, src.baseline_ev, ev)
 
 
 def solve_wb(src: DcpProfile, src_neutral: np.ndarray, look_data: dict, wb_spec: str = "camera",

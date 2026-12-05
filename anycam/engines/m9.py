@@ -4,7 +4,7 @@ B&W (the menu's monochrome) is the 11th matrix pair, the Rec. 709 luminance row 
 RGB, with its own five tone curves; those curves are laid out for one stop more signal than the colour ones, so the B&W index
 is floor(value / 32768) (the 18 % grey then leaves at sRGB 118 - 127, as the colour look's 112 - 124).
 
-Exposure is bridged to the M9 standard rendering at BE_M9 = -0.5: k = 2^(EV + BE_src - BE_M9).
+Exposure is bridged to the M9 standard rendering at BE_M9 = 0.60: k = 2^(EV + BE_src - BE_M9) * (0.18 / ACR3_GREY_IN).
 """
 import math
 import struct
@@ -18,7 +18,7 @@ from ..core.color import ACR3_GREY_IN, P3_TO_XYZ, SRGB_TO_XYZ, cct_duv
 from ..core.dcp import DcpProfile, find_adobe_standard
 from ..core.gpu import as_t, map_pixels, resolve_device
 from ..core.output import encode_from_srgb_t, srgb_oetf_t
-from ..core.raw import RawFrame
+from ..core.raw import RawFrame, scene_exposure
 from ._leica_enhance import LeicaHighlight
 from .m9_awb import PRESET_NAMES, REF_REFERENCE_BODY, Awb, sample_windows
 
@@ -55,8 +55,7 @@ def decode_m9_bin(path: Path = DEFAULT_M9_LOOK, dcp_hint: Path | None = None) ->
 def exposure(frame: RawFrame, src: DcpProfile, ev: float) -> tuple[float, int]:
     """(k_to_m9, metered BV x 256) for the frame."""
     raw_base_ev = frame.raw_base_ev(raf_input_scale=True)
-    src_base_ev = raw_base_ev + src.baseline_ev
-    k = float(2.0 ** (ev + src_base_ev - BE_M9) * (0.18 / ACR3_GREY_IN))
+    k = scene_exposure(frame, src.baseline_ev, ev) * (2.0 ** -BE_M9)
     bv = round((frame.ev100 + raw_base_ev - 5.0) * 256) if frame.ev100 is not None else 1500
     return k, bv
 
@@ -127,8 +126,9 @@ def solve_wb(cam_rgb: np.ndarray, src: DcpProfile, src_neutral: np.ndarray, k_to
 
 def m9_kernel_t(m9raw_wb: torch.Tensor, records_2x3x3: torch.Tensor, curve_2048: torch.Tensor,
                 index_div: float = 65536.0, enhance: str = "off",
-                highlight: LeicaHighlight | None = None, srgb_to_p3_t: torch.Tensor | None = None) -> torch.Tensor:
-    """Colour kernel: white-balanced M9 raw (N, 3) -> sRGB-encoded (N, 3) or HLG P3 when enhance=='range'."""
+                highlight: LeicaHighlight | None = None, srgb_to_p3_t: torch.Tensor | None = None,
+                display: str = "sdr") -> torch.Tensor:
+    """Colour kernel: white-balanced M9 raw (N, 3) -> sRGB-encoded (N, 3), or HLG P3 when enhance=='range' and display=='hdr'."""
     if highlight is None:
         px = torch.floor(torch.clamp(m9raw_wb, 0.0, 1.0) * 16383.0)
         first = (px[:, 0] >= px[:, 1]).unsqueeze(-1)
@@ -140,7 +140,7 @@ def m9_kernel_t(m9raw_wb: torch.Tensor, records_2x3x3: torch.Tensor, curve_2048:
     first = (px[:, 0] >= px[:, 1]).unsqueeze(-1)
     val = torch.where(first, px @ records_2x3x3[0].T, px @ records_2x3x3[1].T)
     idx_f = torch.floor(val / index_div).clamp_min(0.0)
-    if enhance == "soft":
+    if enhance == "soft" or display != "hdr":
         return highlight.soft_t(idx_f, curve_2048)
 
     peak = 1.25 * highlight.knee_light * math.exp(LeicaHighlight.MASTER_SLOPE * highlight.range)
@@ -151,11 +151,15 @@ def m9_kernel_t(m9raw_wb: torch.Tensor, records_2x3x3: torch.Tensor, curve_2048:
 
 def render(cam_rgb: np.ndarray, src: DcpProfile, look: dict, wb_state: dict, k_to_m9: float, *,
            contrast: int = 0, saturation: int = 0, mono: bool = False, enhance: str = "off",
-           use_hsm: bool = True, out_space: str = "srgb", device: str = "auto",
+           display: str = "sdr", use_hsm: bool = True, out_space: str = "srgb", device: str = "auto",
            chunk_pixels: int = 8_000_000) -> np.ndarray:
     """Sensor-oriented camera RGB -> dual-DCP -> M9 raw x AWB gain -> colour kernel -> encoded output."""
     if enhance not in ENHANCES:
         raise ValueError(f"Unsupported enhance '{enhance}'. Choose off, soft, or range.")
+    if display not in ("sdr", "hdr"):
+        raise ValueError(f"Unsupported display '{display}'. Choose sdr or hdr.")
+    if display == "hdr" and enhance != "range":
+        raise ValueError("m9: display='hdr' requires enhance='range'")
     dev = resolve_device(device)
     bridge = DualDcpBridge(src, look["profile"], wb_state["white"], k_to_m9, use_hsm, dev)
     g_t = as_t(wb_state["gain"], dev)
@@ -168,10 +172,10 @@ def render(cam_rgb: np.ndarray, src: DcpProfile, look: dict, wb_state: dict, k_t
         curve_np, div = look["curves"][step], 65536.0
     curve_t = as_t(curve_np, dev)
     highlight = None if enhance == "off" else LeicaHighlight(curve_np, k_to_m9 * 16383.0 * 8192.0 / div)
-    srgb_to_p3_t = as_t(_SRGB_TO_P3, dev) if enhance == "range" else None
+    srgb_to_p3_t = as_t(_SRGB_TO_P3, dev) if (enhance == "range" and display == "hdr") else None
 
     def fn(c):
-        res = m9_kernel_t(bridge(c) * g_t, rec_t, curve_t, div, enhance, highlight, srgb_to_p3_t)
-        return res if enhance == "range" else encode_from_srgb_t(res, out_space, dev)
+        res = m9_kernel_t(bridge(c) * g_t, rec_t, curve_t, div, enhance, highlight, srgb_to_p3_t, display)
+        return res if (enhance == "range" and display == "hdr") else encode_from_srgb_t(res, out_space, dev)
 
     return map_pixels(cam_rgb, fn, dev, chunk_pixels)

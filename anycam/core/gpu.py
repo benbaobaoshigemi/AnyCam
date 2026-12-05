@@ -75,15 +75,27 @@ def lookup_hsm_t(h: torch.Tensor, s: torch.Tensor, table: torch.Tensor) -> torch
     )
 
 
+def _hsm_encode_srgb_t(x: torch.Tensor) -> torch.Tensor:
+    """Piecewise sRGB OETF used by DNG ProfileHueSatMapEncoding=1 (extended smoothly above 1.0)."""
+    c = x.clamp_min(0.0)
+    return torch.where(c <= 0.0031308, c * 12.92, 1.055 * c.clamp_min(1e-9).pow(1.0 / 2.4) - 0.055)
+
+
+def _hsm_decode_srgb_t(x: torch.Tensor) -> torch.Tensor:
+    """Inverse of _hsm_encode_srgb_t."""
+    c = x.clamp_min(0.0)
+    return torch.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055).clamp_min(1e-9).pow(2.4))
+
+
 def apply_hsm_t(pp: torch.Tensor, table: torch.Tensor, srgb_encoded: bool = False) -> torch.Tensor:
     """Forward 2-D HueSatMap on linear ProPhoto (N, 3)."""
     if srgb_encoded:
-        pp = torch.clamp(pp, min=0.0) ** (1.0 / 2.2)
+        pp = _hsm_encode_srgb_t(pp)
     h, s, v = rgb_to_hsv_t(pp)
     m = lookup_hsm_t(h, s, table)
     out = hsv_to_rgb_t(h + m[..., 0] * 6.0 / 360.0, (s * m[..., 1]).clamp(0.0, 1.0), (v * m[..., 2]).clamp_min(0.0))
     if srgb_encoded:
-        out = out ** 2.2
+        out = _hsm_decode_srgb_t(out)
     return out
 
 
@@ -105,9 +117,11 @@ def build_inv_hsm_t(table: torch.Tensor, hd_inv: int = 360, sd_inv: int = 101, r
     return torch.stack([dh, ms, mv], dim=-1).reshape(hd_inv, sd_inv, 3)
 
 
-def inverse_hsm_t(pp: torch.Tensor, table: torch.Tensor, rounds: int = 40, inv_table: torch.Tensor | None = None) -> torch.Tensor:
+def inverse_hsm_t(pp: torch.Tensor, table: torch.Tensor, rounds: int = 40, inv_table: torch.Tensor | None = None,
+                  srgb_encoded: bool = False) -> torch.Tensor:
     """Fixed-point inverse HueSatMap; with inv_table: precomputed warm start + 2 polish steps."""
-    h1, s1, v1 = rgb_to_hsv_t(pp.clamp_min(0.0))
+    x = _hsm_encode_srgb_t(pp) if srgb_encoded else pp.clamp_min(0.0)
+    h1, s1, v1 = rgb_to_hsv_t(x)
     if inv_table is not None:
         m0 = lookup_hsm_t(h1, s1, inv_table)
         h = (h1 + m0[..., 0] * 6.0 / 360.0) % 6.0
@@ -121,4 +135,5 @@ def inverse_hsm_t(pp: torch.Tensor, table: torch.Tensor, rounds: int = 40, inv_t
         h = (h1 - m[..., 0] * 6.0 / 360.0) % 6.0
         s = (s1 / m[..., 1].clamp_min(1e-4)).clamp(0.0, 1.0)
     m = lookup_hsm_t(h, s, table)
-    return hsv_to_rgb_t(h, s, v1 / m[..., 2].clamp_min(1e-4))
+    out = hsv_to_rgb_t(h, s, v1 / m[..., 2].clamp_min(1e-4))
+    return _hsm_decode_srgb_t(out) if srgb_encoded else out

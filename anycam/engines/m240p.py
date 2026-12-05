@@ -4,7 +4,7 @@ WB and the dual-DCP hand-off stay inside one calibrator: M240 Adobe Standard CM 
 scene white, the gain and the bridge (Leica DNG-embedded ColorMatrix is never mixed with Adobe FM/HSM).
 --wb auto runs the camera's own AWB (m240_awb.py) once on its 30 x 30 windows of the M240 raw bridged under the
 source's as-shot white.
-Exposure: DNG WhiteLevel 15000 shifted right 2 bits into the 12-bit colorcomp scale (3750), BE_M240 = 0.0.
+Exposure: DNG WhiteLevel 15000 shifted right 2 bits into the 12-bit colorcomp scale (3750), BE_M240 = 0.80 (with 0.18 / ACR3_GREY_IN scene alignment).
 """
 import struct
 from pathlib import Path
@@ -17,7 +17,7 @@ from ..core.color import ACR3_GREY_IN, P3_TO_XYZ, SRGB_TO_XYZ, cct_duv, parse_wb
 from ..core.dcp import DcpProfile, find_adobe_standard
 from ..core.gpu import as_t, map_pixels, resolve_device
 from ..core.output import encode_from_srgb_t, srgb_oetf_t
-from ..core.raw import RawFrame
+from ..core.raw import RawFrame, scene_exposure
 from ._leica_enhance import LeicaHighlight, srgb_decode_signed_t
 from .m240_awb import PRESET_NAMES, WHITE_LEVEL, Awb, blocks_of_means, sample_windows
 
@@ -55,8 +55,7 @@ def decode_m240p_bin(path: Path = DEFAULT_M240P_LOOK, dcp_hint: Path | None = No
 
 
 def exposure(frame: RawFrame, src: DcpProfile, ev: float) -> float:
-    src_base_ev = frame.raw_base_ev(raf_input_scale=True) + src.baseline_ev
-    return float(2.0 ** (ev + src_base_ev - BE_M240) * (0.18 / ACR3_GREY_IN))
+    return scene_exposure(frame, src.baseline_ev, ev) * (2.0 ** -BE_M240)
 
 
 def metered_bv(frame: RawFrame) -> int:
@@ -178,7 +177,8 @@ def _gamut_reach_t(rgb: torch.Tensor, luma: torch.Tensor) -> torch.Tensor:
 
 def m240_kernel_t(cam12_wb: torch.Tensor, cc_t: torch.Tensor, tone_t: torch.Tensor, gamma_t: torch.Tensor,
                   lumisat_t: torch.Tensor | None, enhance: str = "off",
-                  highlight: LeicaHighlight | None = None, srgb_to_p3_t: torch.Tensor | None = None) -> torch.Tensor:
+                  highlight: LeicaHighlight | None = None, hl_curve_t: torch.Tensor | None = None,
+                  srgb_to_p3_t: torch.Tensor | None = None) -> torch.Tensor:
     """colorcomp -> tone_gain -> 12-bit gamma -> BT.601 lumisat; returns Display P3 linear if enhance=='gamut', else sRGB-encoded."""
     max_in = 1e9 if highlight is not None else float(TONE_LEN - 1)
     rgb = torch.clamp(cam12_wb @ cc_t.T, 0.0, max_in)
@@ -191,8 +191,8 @@ def m240_kernel_t(cam12_wb: torch.Tensor, cc_t: torch.Tensor, tone_t: torch.Tens
     j0 = torch.floor(rgb_t).long().clamp(0, GAMMA_LEN - 2)
     jfrac = rgb_t - j0.to(torch.float32)
     enc = gamma_t[j0] * (1.0 - jfrac) + gamma_t[j0 + 1] * jfrac
-    if highlight is not None:
-        enc = torch.where(rgb > highlight.knee, highlight.soft_t(rgb, torch.from_numpy(highlight.curve).to(rgb.device)), enc)
+    if highlight is not None and hl_curve_t is not None:
+        enc = torch.where(rgb > highlight.knee, highlight.soft_t(rgb, hl_curve_t), enc)
 
     y = (0.299 * enc[..., 0] + 0.587 * enc[..., 1] + 0.114 * enc[..., 2]).unsqueeze(-1)
     if lumisat_t is None:
@@ -239,16 +239,18 @@ def render(cam_rgb: np.ndarray, src: DcpProfile, look: dict, wb_state: dict, k_t
     tone_t = as_t(look["tone_gain"][t_idx], dev)
     ls_t = None if mono else as_t(look["lumisat"][s_idx], dev)
     highlight = None
+    hl_curve_t = None
     if enhance == "soft":
         x = np.arange(TONE_LEN, dtype=np.float64)
-        idx = np.clip(np.floor(x * look["tone_gain"][t_idx] / 2048.0).astype(np.int64), 0, GAMMA_LEN - 1)
+        idx = np.clip(np.floor(x * look["tone_gain"][t_idx]).astype(np.int64), 0, GAMMA_LEN - 1)
         highlight = LeicaHighlight(look["gamma"][idx], k_to_m240 * M240_WHITE_LEVEL)
+        hl_curve_t = as_t(highlight.curve, dev)
     srgb_to_p3_t = as_t(_SRGB_TO_P3, dev) if enhance == "gamut" else None
     p3_to_srgb_t = as_t(np.linalg.inv(_SRGB_TO_P3), dev)
 
     def fn(c):
         cam12_wb = (torch.clamp(bridge(c), min=0.0) * g_t) * M240_WHITE_LEVEL
-        res = m240_kernel_t(cam12_wb, cc_t, tone_t, gamma_t, ls_t, enhance, highlight, srgb_to_p3_t)
+        res = m240_kernel_t(cam12_wb, cc_t, tone_t, gamma_t, ls_t, enhance, highlight, hl_curve_t, srgb_to_p3_t)
         if enhance == "gamut" and not mono:
             if out_space == "p3":
                 return srgb_oetf_t(res)

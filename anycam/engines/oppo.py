@@ -13,7 +13,7 @@ from ..core.color import P3_TO_XYZ, SRGB_TO_XYZ, parse_wb_cct_duv, white_xyz_fro
 from ..core.dcp import DcpProfile, find_adobe_standard
 from ..core.gpu import as_t, map_pixels, resolve_device
 from ..core.output import encode_from_srgb_t, srgb_oetf_t
-from ..core.raw import RawFrame
+from ..core.raw import RawFrame, scene_exposure
 
 DEFAULT_OPPO_LOOK = Path(__file__).resolve().parent.parent.parent / "assets" / "oppo" / "oppo_master.bin"
 X9U_DCP = "OPPO Find X9 Ultra wide camera 23mm f1.5 Adobe Standard.dcp"
@@ -119,8 +119,7 @@ def decode_oppo_bin(path: Path = DEFAULT_OPPO_LOOK, dcp_hint: Path | None = None
 
 def exposure(frame: RawFrame, src: DcpProfile, look: dict, ev: float) -> float:
     """Scale mapping source RAW 18% grey (ACR3 0.0941414 * 2^-BE) to X9U post-CCM grey_lin."""
-    src_base_ev = frame.raw_base_ev(raf_input_scale=True) + src.baseline_ev
-    return float(2.0 ** (ev + src_base_ev) * (look["grey_lin"] / ACR3_GREY_IN))
+    return scene_exposure(frame, src.baseline_ev, ev) * (look["grey_lin"] / 0.18)
 
 
 def solve_wb(src: DcpProfile, src_neutral: np.ndarray, wb_spec: str, look: dict) -> dict:

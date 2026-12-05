@@ -64,12 +64,12 @@ AnyCam 不附带任何 Adobe 文件。每个引擎都需要两份 Adobe Standard
 
 AnyCam 依次在三处找目标相机的配置文件：环境变量 `ANYCAM_ADOBE_DIR` 指向的目录、`--dcp` 所在的目录、上面的默认安装目录。
 
-**Linux**：DNG Converter 没有 Linux 版。请用户从一台装了 DNG Converter 的 Windows / Mac 上，把上表四个文件和源相机的文件拷到同一个目录，再设 `ANYCAM_ADOBE_DIR` 指向它。
+**Linux**：DNG Converter 没有 Linux 版。请用户从一台装了 DNG Converter 的 Windows / Mac 上，把上表五个目标机型配置文件（以及所需的源相机配置文件）拷到同一个目录，再设 `ANYCAM_ADOBE_DIR` 指向它。
 
 **核对**（Windows 示例，其他系统换成对应目录）：
 
 ```bash
-ls "C:/ProgramData/Adobe/CameraRaw/CameraProfiles/Adobe Standard" | grep -iE "X100VI|M9 Digital|M10-R|Typ 240|100-20-Coated6"
+ls "C:/ProgramData/Adobe/CameraRaw/CameraProfiles/Adobe Standard" | grep -iE "X100VI|M9 Digital|M10-R|Typ 240|100-20-Coated6|Find X9 Ultra"
 ```
 
 应列出所需目标机型的配置文件。缺哪个，就无法使用对应的子命令；报错信息会指出缺的文件名。

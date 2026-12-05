@@ -13,9 +13,10 @@ import numpy as np
 import rawpy
 from threadpoolctl import threadpool_limits
 
-# Fujifilm RAF: X100VI front-end input scale. The Fuji engine's look carries it inside
-# its own front stage, so a RAF feeds the Fuji engine without it; every other engine works in
-# scene-referred 18% grey and folds it into the RAF baseline (DR100 ~+0.451 EV instead of +1.263 EV).
+from .color import ACR3_GREY_IN
+
+# Fujifilm RAF: X100VI front-end input scale; folded into RAF baselines so all engines share
+# the same scene-referred 18% grey convention (DR100 ~+0.451 EV).
 RAF_INPUT_SCALE = 0.569589
 
 
@@ -42,6 +43,12 @@ class RawFrame:
         if raf_input_scale:
             base = float(np.log2(15360.0 / 3200.0) - 1.0 + np.log2(RAF_INPUT_SCALE) + self.raf_dr_ev)
         return base
+
+
+def scene_exposure(frame: RawFrame, baseline_ev: float, ev: float = 0.0) -> float:
+    """Scale mapping RealSensor 18% grey (ACR3 0.0941414 * 2^-be) to 0.18 scene units."""
+    be = frame.raw_base_ev(raf_input_scale=True) + baseline_ev
+    return float(2.0 ** (ev + be) * (0.18 / ACR3_GREY_IN))
 
 
 def _raf_dr_ev(raw_obj) -> float:

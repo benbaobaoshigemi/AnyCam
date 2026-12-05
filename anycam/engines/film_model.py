@@ -1225,15 +1225,17 @@ class _PrintChain:
             cols.append(self._unmix_read(a)[0])
         self.unmix_inv = np.linalg.inv(np.column_stack(cols))
         # Viewing light
-        k_v = o.viewing_kelvin
-        if k_v > 0.0 and abs(k_v - 5003.0) < 50.0:
+        k_v = float(o.viewing_kelvin)
+        if k_v <= 0.0:
+            vill = data.xenon if ps.projected else data.d50
+        elif abs(k_v - 5003.0) < 50.0:
             vill = data.d50
-        elif k_v > 0.0 and abs(k_v - 6504.0) < 50.0:
+        elif abs(k_v - 6504.0) < 50.0:
             vill = data.daylight6504
-        elif k_v > 0.0 and abs(k_v - 2856.0) < 50.0:
+        elif abs(k_v - 2856.0) < 50.0:
             vill = data.tungsten2856
         else:
-            vill = data.xenon if ps.projected else data.d50
+            raise ValueError(f"film: unsupported viewing_kelvin={k_v}; use 0 (default), 2856, 5003, or 6504")
         self.disp_m = _display_matrix(data, vill)
         self.preflash = max(float(o.printer_preflash), 0.0)
         self.bleach = 0.0 if (stock.reversal or stock.monochrome) else float(np.clip(o.bleach, 0.0, 1.0))

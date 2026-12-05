@@ -6,7 +6,7 @@ from pathlib import Path
 from .core.dcp import DcpProfile
 from .core.denoise import DENOISE_LEVELS, denoise_np
 from .core.gpu import device_name, resolve_device
-from .core.output import OUT_SPACES, build_p3_icc, save_output, save_png16_cicp, save_uhdr_jpeg
+from .core.output import OUT_SPACES, build_adobe_icc, build_p3_icc, save_output, save_png16_cicp, save_uhdr_jpeg
 from .core.bokeh import LENSES, LOOKS, at_aperture
 from .core.light_sources import BOOSTS
 from .core.raw import load_raw, orient_np
@@ -140,7 +140,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--shutter", type=float, default=0.0, help="Shutter duration in seconds for reciprocity failure (0 = off)")
     g.add_argument("--dir", type=float, default=1.0, dest="dir_strength", help="DIR coupler strength 0..3 (default: 1.0)")
     g.add_argument("--bleach", type=float, default=0.0, help="Bleach bypass retained silver 0..1 (default: 0)")
-    g.add_argument("--viewing-kelvin", type=float, default=0.0, help="Print viewing light in K (0 = default D50 / Xenon)")
+    g.add_argument("--viewing-kelvin", type=float, default=0.0, help="Print viewing light in K: 0 (default D50 / Xenon), 2856, 5003, or 6504")
     g.add_argument("--camera-preflash", type=float, default=0.0, help="Camera film pre-exposure 0..0.25")
     g.add_argument("--printer-preflash", type=float, default=0.0, help="Printer paper preflash 0..0.2")
     g.add_argument("--head-y", type=float, default=0.0, help="Enlarger yellow head trim -0.3..+0.3")
@@ -230,7 +230,7 @@ def run_m9(args, frame, dev):
         iso=_parse_iso_gate(args.iso_gate, frame.iso), use_hsm=not args.no_hsm, device=args.device,
     )
     out = m9.render(frame.cam_rgb, src, look, wb, k, contrast=args.contrast, saturation=args.saturation, mono=args.mono,
-                    enhance=args.enhance, use_hsm=not args.no_hsm, out_space=args.out_space, device=args.device)
+                    enhance=args.enhance, display=args.display, use_hsm=not args.no_hsm, out_space=args.out_space, device=args.device)
     out = orient_np(out, frame.flip)
     desc = (f"sensor=Leica-M9 wb={wb['mode']} xy={wb['xy']} CCT={wb['cct']:.0f}K Duv={wb['duv']:+.4f} bv={bv} | "
             f"C={args.contrast:+d} " + ("B&W" if args.mono else f"S={args.saturation:+d}") +
@@ -329,7 +329,8 @@ def run_film(args, frame, dev):
         out_space=args.out_space, device=args.device,
     )
     desc = (f"sensor=VirtualScene film={info['stock']} medium={args.medium} frame={args.frame} "
-            f"grain={'off' if args.no_grain else 'on'} halo={'off' if args.no_halation else 'on'} | CCT={info['cct']:.0f}K")
+            f"grain={'off' if args.no_grain else 'on'} halo={'off' if args.no_halation else 'on'} | CCT={info['cct']:.0f}K"
+            + (" (spatial skipped >80MP)" if info.get("spatial_skipped") else ""))
     return out, desc, f"film_{info['stock']}_{args.medium}"
 
 
@@ -488,13 +489,10 @@ def main(argv=None) -> int:
         save_png16_cicp(out, out_path, primaries=12, transfer=18)  # Display P3 + HLG
     elif args.engine == "oppo" and args.display == "uhdr":
         from .engines import oppo
-        icc = build_p3_icc() if args.out_space == "p3" else None
+        icc = build_p3_icc() if args.out_space == "p3" else (build_adobe_icc() if args.out_space == "adobe" else None)
         save_uhdr_jpeg(out, gm, out_path, gain_map_max=oppo.GAIN_MAP_MAX_LOG2, icc_profile=icc)
     else:
-        need_p3_icc = (args.out_space == "p3") and (
-            args.engine in ("oppo", "x2d", "film") or (args.engine == "m240p" and args.enhance == "gamut")
-        )
-        icc = build_p3_icc() if need_p3_icc else None
+        icc = build_p3_icc() if args.out_space == "p3" else (build_adobe_icc() if args.out_space == "adobe" else None)
         save_output(out, out_path, icc_profile=icc)
     t_save = time.perf_counter()
 

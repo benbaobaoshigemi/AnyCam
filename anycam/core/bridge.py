@@ -46,7 +46,7 @@ class DualDcpBridge:
         self.real_sensor = src if isinstance(src, RealSensor) else RealSensor(src_prof, name=src_prof.name)
         self.virtual_sensor = dst if isinstance(dst, VirtualSensor) else VirtualSensor(dst_prof, name=dst_prof.name)
         m_to_pp, src_hsm, self.src_srgb = src_prof.to_scene_params(white_xyz)
-        m_from_pp, dst_hsm, _ = dst_prof.from_scene_params(white_xyz)
+        m_from_pp, dst_hsm, self.dst_srgb = dst_prof.from_scene_params(white_xyz)
         self.m_to_pp_t = as_t(m_to_pp, dev).T.contiguous()
         self.m_from_pp_t = as_t(m_from_pp, dev).T.contiguous()
         self.src_hsm_t = as_t(src_hsm, dev) if (use_hsm and src_hsm is not None) else None
@@ -62,7 +62,7 @@ class DualDcpBridge:
             pp = apply_hsm_t(pp, self.src_hsm_t, srgb_encoded=self.src_srgb)
         if self.dst_hsm_t is not None:
             if self.inv_t is not None:
-                pp = inverse_hsm_t(pp, self.dst_hsm_t, inv_table=self.inv_t)
+                pp = inverse_hsm_t(pp, self.dst_hsm_t, inv_table=self.inv_t, srgb_encoded=self.dst_srgb)
             else:
-                pp = inverse_hsm_t(pp, self.dst_hsm_t, rounds=self.rounds)
+                pp = inverse_hsm_t(pp, self.dst_hsm_t, rounds=self.rounds, srgb_encoded=self.dst_srgb)
         return (pp @ self.m_from_pp_t) * self.k

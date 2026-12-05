@@ -206,12 +206,20 @@ def apply_halation_gpu(pp_hwc: torch.Tensor, prepared: PreparedFilm, pp_clip: fl
     for s0 in range(0, flat_u.shape[0], chunk):
         e_base[s0:s0 + chunk] = torch.pow(10.0, _grid_sample_3d(exp_vol, flat_u[s0:s0 + chunk]))
 
-    # Clipped light-source extra exposure on full frame + cell scatter
+    # Clipped light-source extra exposure on full frame + cell scatter (evaluated along exact degree-1 homogeneous spectral ray)
+    e_source_hwc = e_base.view(H, W, 3)
     if boost_name != "off" and boost_name in BOOSTS:
-        pp_extra = extra_light(c_clamped, BOOSTS[boost_name])
-        e_source_hwc = e_base.view(H, W, 3) + (pp_extra[0].permute(1, 2, 0)) * (e_base.view(H, W, 3) / c_clamped[0].permute(1, 2, 0).clamp_min(1e-4))
-    else:
-        e_source_hwc = e_base.view(H, W, 3)
+        pp_extra = extra_light(c_clamped, BOOSTS[boost_name])[0].permute(1, 2, 0)
+        pk = pp_extra.amax(dim=-1)
+        mask = pk > 0.0
+        if bool(mask.any()):
+            u_dir = pp_extra[mask] / pk[mask].unsqueeze(-1).clamp_min(1e-6)
+            u_enc = u_dir.clamp_min(1e-7).pow(1.0 / _LINEAR_EXP)
+            e_unit = torch.empty_like(u_enc)
+            for s0 in range(0, u_enc.shape[0], chunk):
+                e_unit[s0:s0 + chunk] = torch.pow(10.0, _grid_sample_3d(exp_vol, u_enc[s0:s0 + chunk]))
+            e_source_hwc = e_source_hwc.clone()
+            e_source_hwc[mask] = e_source_hwc[mask] + e_unit * pk[mask].unsqueeze(-1)
 
     src_grid = F.adaptive_avg_pool2d(e_source_hwc.permute(2, 0, 1).unsqueeze(0), (grid_h, grid_w))
     s_scattered = torch.zeros_like(src_grid)

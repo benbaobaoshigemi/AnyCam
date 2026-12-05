@@ -6,7 +6,7 @@ WB closes two loops on the same frame:
   --wb CCT[K][,Duv]  the camera's CM_LT/CM_HT turn the set white into gain and CC0.
 The dual-DCP bridge always takes the scene light, estimated by the source's as-shot white; the WB mode only
 chooses the M10-R gain and CC0.
-Exposure: DNG white level 15000, BE_M10R = 0.0.
+Exposure: DNG white level 15000, BE_M10R = 0.75 (with 0.18 / ACR3_GREY_IN scene alignment).
 """
 import struct
 from pathlib import Path
@@ -19,7 +19,7 @@ from ..core.color import ACR3_GREY_IN, BRADFORD, BRADFORD_INV, XYZ_D50, cct_duv,
 from ..core.dcp import DcpProfile, find_adobe_standard
 from ..core.gpu import as_t, map_pixels, resolve_device
 from ..core.output import encode_from_srgb_t
-from ..core.raw import RawFrame
+from ..core.raw import RawFrame, scene_exposure
 
 DEFAULT_M10R_LOOK = Path(__file__).resolve().parent.parent.parent / "assets" / "m10r" / "leica_m10r.bin"
 BE_M10R = 0.75
@@ -77,8 +77,7 @@ def decode_m10r_bin(path: Path = DEFAULT_M10R_LOOK, dcp_hint: Path | None = None
 
 
 def exposure(frame: RawFrame, src: DcpProfile, ev: float) -> float:
-    src_base_ev = frame.raw_base_ev(raf_input_scale=True) + src.baseline_ev
-    return float(2.0 ** (ev + src_base_ev - BE_M10R) * (0.18 / ACR3_GREY_IN))
+    return scene_exposure(frame, src.baseline_ev, ev) * (2.0 ** -BE_M10R)
 
 
 def metered_bv(frame: RawFrame) -> int:

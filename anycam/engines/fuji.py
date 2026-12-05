@@ -1,14 +1,13 @@
 """Fujifilm X100VI film simulation engine (20 films) on GPU.
 
-Front end: source Adobe Standard DCP -> fixed D65 ForwardMatrix -> ProPhoto D50, frame CCT from the
+Front end: source Adobe Standard DCP -> ForwardMatrix(CCT) -> ProPhoto D50, frame CCT from the
 camera neutral (McCamy on ColorMatrix1/2). HueSatMap alignment: source DCP HueSatMap forward, X100VI
 HueSatMap inverse. Then the X100VI pipeline: FRONT_M -> WB shift -> 1:2:1 luma -> tone40 (DR100/200,
 Highlight/Shadow) -> film matrix -> tables31 -> chroma4 (Color -4..+4) -> Rec.601 +/-0.5 clamp -> gmod ->
 17^3 3D LUT -> huegain + hueres -> Color Chrome Effect & FX Blue -> sRGB / Display P3 / Adobe RGB.
 
 This engine keeps its own HueSatMap kernels (3-D tables, true sRGB curve for sRGB-encoded maps,
-V clamped to 1, 16-round full fixed-point inverse); they are part of its calibrated look and differ
-from the 2-D bridge kernels in anycam.core.gpu.
+unclamped highlight V, 16-round full fixed-point inverse) to support 3-D source DCPs as well.
 """
 import struct
 from pathlib import Path
@@ -19,7 +18,7 @@ import torch
 from ..core.color import ADOBE_GAMMA, ADOBE_TO_XYZ, BRADFORD, ILLUM_T, SRGB_TO_XYZ, XYZ_D50, XYZ_D65, cat_bradford
 from ..core.dcp import find_adobe_standard, read_dcp
 from ..core.gpu import resolve_device
-from ..core.raw import RawFrame
+from ..core.raw import RawFrame, scene_exposure
 
 DEFAULT_LOOKS_DIR = Path(__file__).resolve().parent.parent.parent / "assets" / "fuji"
 
@@ -101,18 +100,16 @@ class FujiDcpProfile:
 
 
 def fuji_scene(frame: RawFrame, dcp_path: Path, ev: float = 0.0, cct_override: float | None = None):
-    """Camera RGB -> ProPhoto D50 matrix (fixed D65 ForwardMatrix x camera WB x exposure) and frame CCT."""
+    """Camera RGB -> ProPhoto D50 matrix (paired ForwardMatrix(CCT) x camera WB x scene exposure) and frame CCT."""
     prof = FujiDcpProfile(dcp_path)
     neutral = frame.neutral
-    raw_base_ev = frame.raw_base_ev(raf_input_scale=False)
+    raw_base_ev = frame.raw_base_ev(raf_input_scale=True)
     xy, cct = prof.white_from_neutral(neutral)
     if cct_override is not None:
         cct = float(cct_override)
 
     wb_gain = (1.0 / neutral).astype(np.float64)
-    # D65 ForwardMatrix (fm2) is the fixed sensor->ProPhoto calibration, matching the fixed matrix
-    # inside the X100VI ISP & FRONT_M without tungsten FM1 over-saturation.
-    fm = prof.fm2 if prof.fm2 is not None else prof.fm1
+    fm = prof.forward_matrix(cct)
     if fm is not None:
         cam_to_pp = FUJI_XYZ_TO_PROPHOTO @ fm
     else:
@@ -122,7 +119,7 @@ def fuji_scene(frame: RawFrame, dcp_path: Path, ev: float = 0.0, cct_override: f
         cam_to_xyz_d50 = cat_bradford(w_xyz, XYZ_D50) @ (s * inv_cm)
         cam_to_pp = FUJI_XYZ_TO_PROPHOTO @ cam_to_xyz_d50
 
-    total_gain = float(2.0 ** (ev + prof.baseline_ev + raw_base_ev))
+    total_gain = scene_exposure(frame, prof.baseline_ev, ev)
     m_total = (cam_to_pp @ np.diag(wb_gain) * total_gain).astype(np.float32)
     return m_total, {
         "cct": cct,
@@ -325,10 +322,10 @@ def fuji_apply_hsm_t(rgb: torch.Tensor, table: torch.Tensor, srgb_encoded: bool 
                 out = out + (vw * hw * sw).unsqueeze(-1) * table[vi, hi, si]
     h2 = torch.remainder(h + out[..., 0] / 60.0, 6.0)
     s2 = torch.clamp(s * out[..., 1], 0.0, 1.0)
-    v2 = torch.clamp(v * out[..., 2], 0.0, 1.0)
+    v2 = torch.clamp(v * out[..., 2], min=0.0)
     res = _hsv_to_rgb_t(h2, s2, v2)
     if srgb_encoded:
-        res = torch.where(res <= 0.04045, res / 12.92, ((res + 0.055) / 1.055) ** 2.4)
+        res = torch.where(res <= 0.04045, res / 12.92, ((res + 0.055) / 1.055).clamp_min(1e-9) ** 2.4)
     return res
 
 
@@ -374,7 +371,7 @@ def fuji_inverse_hsm_fast_t(s: torch.Tensor, table: torch.Tensor, inv, safe_v: f
     a = _hsv_to_rgb_t(torch.remainder(h1 + dh0, 6.0), sa0, v1 * vr0)
     hd, sd, _ = inv.shape
     cell = rough[torch.remainder(torch.floor(h1 * (hd / 6.0)).long(), hd), torch.floor(s1 * (sd - 1)).long().clamp(0, sd - 2)]
-    slow = (v1 >= safe_v) | (v1 <= 1e-5) | cell
+    slow = (v1 <= 1e-5) | cell
     if bool(slow.any()):
         a[slow] = fuji_inverse_hsm_t(s[slow], table)
     return a
