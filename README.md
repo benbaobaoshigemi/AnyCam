@@ -1,15 +1,16 @@
 # AnyCam
 
+> Porting camera colour pipelines and spectral film models to any RAW via same-calibrator Dual-DCP cancellation (`RealSensor` → `VirtualSensor`) and calibration-only Single-DCP colorimetric transfer (`ForwardMatrix + HueSatMap` only, `LookTable`-free).
+
 AnyCam 是一种通过**虚拟传感器（VirtualSensor）**把相机或胶片管线「移植」到任何拍摄设备上的方法：拿到一条目标机内管线后，用同源双 DCP 对消把你手里相机（`RealSensor`）拍下的 RAW 换算为目标机传感器（`VirtualSensor`）在同一束光下应得的 RAW，再交由目标管线原汁原味地完成显影；对按公开色彩空间或光谱物理建模的后端，则用单 DCP 只取校正送入校准好的虚拟场景空间。
 
 ## 核心模型：RealSensor → DualDcpBridge → VirtualSensor
 
 ```
-RealSensor RAW ─ 解马赛克 ─ [降噪] ─ [虚拟镜头散景] ─ DualDcpBridge ─ VirtualSensor RAW ─ 目标管线 ─ 成片
+RealSensor RAW ─ 解马赛克 ─ [降噪／可选散景] ─ DualDcpBridge ─ VirtualSensor RAW ─ 目标管线 ─ 成片
 ```
 
-- **物理传感器（`RealSensor`）**：实际拍下 RAW 的机身与镜头。
-- **虚拟镜头（Virtual Lens）**：`--bokeh-lens`，在进入色彩管线前的线性光上模拟目标镜头的景深、口径蚀与光斑散景。
+- **物理传感器（`RealSensor`）**：实际拍下 RAW 的源相机。
 - **虚拟传感器（`VirtualSensor`）**：`DualDcpBridge` 把 `RealSensor` 的线性 RAW 经 ProPhoto D50 连接空间对消为目标相机（`VirtualSensor`）的未白平衡 RAW（如虚拟 M9 CCD、虚拟 X2D II 100C 等），再交由其自身的 AWB、色彩矩阵与影调管线处理；单 DCP 路径（ARRI / FotuFilm）则直接进入严格标定的 ProPhoto D50 虚拟参考场景。
 
 ## 已经接入的虚拟传感器与后端
@@ -33,7 +34,7 @@ RealSensor RAW ─ 解马赛克 ─ [降噪] ─ [虚拟镜头散景] ─ DualDc
 
 - `docs/双DCP对消变换.md`：`RealSensor → VirtualSensor` 对消原理与成立条件。
 - `docs/单DCP转移变换.md`：单程校正与连接空间定义。
-- `docs/散景.md`：`--bokeh` 虚拟镜头散景原理。
+- `docs/散景.md`：可选的线性光景深散景预处理（`--bokeh`）。
 
 仓库不附带任何厂商原始文件或 Adobe 配置文件数据；所需的 Adobe Standard `.dcp` 在你本机运行时读取。
 
