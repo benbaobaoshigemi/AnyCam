@@ -13,20 +13,23 @@ import numpy as np
 import torch
 
 from ..core.bridge import DualDcpBridge
-from ..core.color import cct_duv, parse_wb_cct_duv, white_xyz_from_cct_duv
+from ..core.color import ACR3_GREY_IN, P3_TO_XYZ, SRGB_TO_XYZ, cct_duv, parse_wb_cct_duv, white_xyz_from_cct_duv
 from ..core.dcp import DcpProfile, find_adobe_standard
 from ..core.gpu import as_t, map_pixels, resolve_device
-from ..core.output import encode_from_srgb_t
+from ..core.output import encode_from_srgb_t, srgb_oetf_t
 from ..core.raw import RawFrame
-from .m240_awb import WHITE_LEVEL, Awb, blocks_of_means, sample_windows
+from ._leica_enhance import LeicaHighlight, srgb_decode_signed_t
+from .m240_awb import PRESET_NAMES, WHITE_LEVEL, Awb, blocks_of_means, sample_windows
 
 DEFAULT_M240P_LOOK = Path(__file__).resolve().parent.parent.parent / "assets" / "m240p" / "leica_m240p.bin"
-BE_M240 = 0.0
+BE_M240 = 0.80
 M240_WHITE_LEVEL = 3750.0
 TONE_LEN = 4096
 GAMMA_LEN = 4096
 LUMISAT_LEN = 256
-MODES = ("standard", "vivid", "natural")
+MODES = ("standard", "vivid", "natural", "smooth")
+ENHANCES = ("off", "soft", "gamut")
+_SRGB_TO_P3 = np.linalg.inv(P3_TO_XYZ) @ SRGB_TO_XYZ
 
 M240_DCP = "LEICA M (Typ 240) Adobe Standard.dcp"
 
@@ -53,7 +56,7 @@ def decode_m240p_bin(path: Path = DEFAULT_M240P_LOOK, dcp_hint: Path | None = No
 
 def exposure(frame: RawFrame, src: DcpProfile, ev: float) -> float:
     src_base_ev = frame.raw_base_ev(raf_input_scale=True) + src.baseline_ev
-    return float(2.0 ** (ev + src_base_ev - BE_M240))
+    return float(2.0 ** (ev + src_base_ev - BE_M240) * (0.18 / ACR3_GREY_IN))
 
 
 def metered_bv(frame: RawFrame) -> int:
@@ -83,7 +86,8 @@ def solve_wb(src: DcpProfile, src_neutral: np.ndarray, wb_spec: str, look: dict,
     """camera: source Adobe CM -> scene white; CCT[,Duv]: the given white; auto: the M240's own AWB (needs cam_rgb).
     Gain from the M240 Adobe CM for camera / CCT, the camera's Q8 gains for auto."""
     adobe = look["adobe_profile"]
-    if wb_spec.strip().lower() == "auto":
+    spec = wb_spec.strip().lower()
+    if spec == "auto":
         if cam_rgb is None:
             raise ValueError("--wb auto needs the frame")
         # The bridge takes the scene light, estimated by the source's own as-shot white; the M240 AWB runs once on it.
@@ -98,6 +102,39 @@ def solve_wb(src: DcpProfile, src_neutral: np.ndarray, wb_spec: str, look: dict,
             "neutral_m240": neutral,
             "gain": 1.0 / neutral,
             "xy": r["xy"],
+        }
+    if spec in PRESET_NAMES:
+        white_scene, cct_scene = src.white_of_neutral(src_neutral)
+        _, duv_scene = cct_duv(white_scene)
+        awb = Awb()
+        xy = awb.preset(spec)
+        gains = awb.gains_at(*xy)
+        neutral = np.array([256.0 / gains[0], 1.0, 256.0 / gains[2]])
+        return {
+            "mode": spec,
+            "white_scene": white_scene,
+            "cct_scene": float(cct_scene),
+            "duv_scene": float(duv_scene),
+            "neutral_m240": neutral,
+            "gain": 1.0 / neutral,
+            "xy": xy,
+        }
+    if "," not in spec and (spec.endswith("k") or spec.replace(".", "", 1).isdigit()):
+        white_scene, cct_scene = src.white_of_neutral(src_neutral)
+        _, duv_scene = cct_duv(white_scene)
+        awb = Awb()
+        k_val = float(spec[:-1] if spec.endswith("k") else spec)
+        xy = awb.kelvin(k_val)
+        gains = awb.gains_at(*xy)
+        neutral = np.array([256.0 / gains[0], 1.0, 256.0 / gains[2]])
+        return {
+            "mode": f"{int(round(k_val))}K",
+            "white_scene": white_scene,
+            "cct_scene": float(cct_scene),
+            "duv_scene": float(duv_scene),
+            "neutral_m240": neutral,
+            "gain": 1.0 / neutral,
+            "xy": xy,
         }
     mode, cct_in, duv_in = parse_wb_cct_duv(wb_spec)
     if mode == "camera":
@@ -128,38 +165,71 @@ def look_indices(mode: str, contrast: int = 0, saturation: int = 0) -> tuple[int
         return int(np.clip(round(contrast), -2, 2)) + 2, int(np.clip(round(saturation), -2, 2)) + 2
     if m == "vivid":
         return 5, 5
-    if m == "natural":
+    if m in ("natural", "smooth"):
         return 6, 6
-    raise ValueError(f"Unsupported mode '{mode}'. Choose standard, vivid, or natural.")
+    raise ValueError(f"Unsupported mode '{mode}'. Choose standard, vivid, natural, or smooth.")
+
+
+def _gamut_reach_t(rgb: torch.Tensor, luma: torch.Tensor) -> torch.Tensor:
+    d = rgb - luma
+    room = torch.where(d > 0.0, 1.0 - luma, luma).clamp_min(1e-6)
+    return torch.where(d != 0.0, d.abs() / room, 0.0).max(dim=-1, keepdim=True).values
 
 
 def m240_kernel_t(cam12_wb: torch.Tensor, cc_t: torch.Tensor, tone_t: torch.Tensor, gamma_t: torch.Tensor,
-                  lumisat_t: torch.Tensor | None) -> torch.Tensor:
-    """colorcomp -> tone_gain -> 12-bit gamma -> BT.601 lumisat (None = monochrome); returns sRGB-encoded (N, 3)."""
-    rgb = torch.clamp(cam12_wb @ cc_t.T, 0.0, float(TONE_LEN - 1))
-    i0 = torch.floor(rgb).long().clamp(0, TONE_LEN - 2)
-    frac = rgb - i0.to(torch.float32)
+                  lumisat_t: torch.Tensor | None, enhance: str = "off",
+                  highlight: LeicaHighlight | None = None, srgb_to_p3_t: torch.Tensor | None = None) -> torch.Tensor:
+    """colorcomp -> tone_gain -> 12-bit gamma -> BT.601 lumisat; returns Display P3 linear if enhance=='gamut', else sRGB-encoded."""
+    max_in = 1e9 if highlight is not None else float(TONE_LEN - 1)
+    rgb = torch.clamp(cam12_wb @ cc_t.T, 0.0, max_in)
+    idx_clip = rgb.clamp(0.0, float(TONE_LEN - 1))
+    i0 = torch.floor(idx_clip).long().clamp(0, TONE_LEN - 2)
+    frac = idx_clip - i0.to(torch.float32)
     gain = tone_t[i0] * (1.0 - frac) + tone_t[i0 + 1] * frac
-    rgb_t = torch.clamp(rgb * gain, 0.0, float(GAMMA_LEN - 1))
+    rgb_t = torch.clamp(idx_clip * gain, 0.0, float(GAMMA_LEN - 1))
 
     j0 = torch.floor(rgb_t).long().clamp(0, GAMMA_LEN - 2)
     jfrac = rgb_t - j0.to(torch.float32)
-    srgb = gamma_t[j0] * (1.0 - jfrac) + gamma_t[j0 + 1] * jfrac
+    enc = gamma_t[j0] * (1.0 - jfrac) + gamma_t[j0 + 1] * jfrac
+    if highlight is not None:
+        enc = torch.where(rgb > highlight.knee, highlight.soft_t(rgb, torch.from_numpy(highlight.curve).to(rgb.device)), enc)
 
-    y = 0.299 * srgb[..., 0] + 0.587 * srgb[..., 1] + 0.114 * srgb[..., 2]
+    y = (0.299 * enc[..., 0] + 0.587 * enc[..., 1] + 0.114 * enc[..., 2]).unsqueeze(-1)
     if lumisat_t is None:
-        return y.unsqueeze(-1).expand_as(srgb)
-    yi = torch.clamp(y * float(LUMISAT_LEN - 1), 0.0, float(LUMISAT_LEN - 1))
+        return y.expand_as(enc)
+    yi = torch.clamp(y.squeeze(-1) * float(LUMISAT_LEN - 1), 0.0, float(LUMISAT_LEN - 1))
     k0 = torch.floor(yi).long().clamp(0, LUMISAT_LEN - 2)
     kfrac = yi - k0.to(torch.float32)
     sat_g = lumisat_t[k0] * (1.0 - kfrac) + lumisat_t[k0 + 1] * kfrac
-    return torch.clamp(y.unsqueeze(-1) + (srgb - y.unsqueeze(-1)) * sat_g.unsqueeze(-1), 0.0, 1.0)
+    pushed = y + (enc - y) * sat_g.unsqueeze(-1)
+    if enhance == "soft":
+        before = _gamut_reach_t(enc, y).clamp_max(1.0)
+        reach = _gamut_reach_t(pushed, y)
+        start = before.clamp_min(0.8)
+        u = reach - start
+        room = (1.0 - start).clamp_min(0.0)
+        soft_r = torch.where(room > 0.0, room * u / (room + u), 0.0)
+        keep = torch.where(reach > start, (start + soft_r) / reach.clamp_min(1e-6), 1.0)
+        return torch.clamp(y + (pushed - y) * keep, 0.0, 1.0)
+    if enhance == "gamut" and srgb_to_p3_t is not None:
+        lin_p3 = srgb_decode_signed_t(pushed) @ srgb_to_p3_t.T
+        p3_y = (lin_p3 * as_t(P3_TO_XYZ[1], lin_p3.device)).sum(-1, keepdim=True)
+        mn = lin_p3.min(-1, keepdim=True).values
+        neg_s = torch.where(mn < 0.0, p3_y / (p3_y - mn).clamp_min(1e-12), 1.0)
+        lin_p3 = p3_y + (lin_p3 - p3_y) * neg_s
+        mx = lin_p3.max(-1, keepdim=True).values
+        hi_s = torch.where(mx > 1.0, (1.0 - p3_y).clamp_min(0.0) / (mx - p3_y).clamp_min(1e-12), 1.0)
+        lin_p3 = torch.where(p3_y <= 0.0, 0.0, torch.where(p3_y >= 1.0, 1.0, p3_y + (lin_p3 - p3_y) * hi_s))
+        return torch.clamp(lin_p3, 0.0, 1.0)
+    return torch.clamp(pushed, 0.0, 1.0)
 
 
 def render(cam_rgb: np.ndarray, src: DcpProfile, look: dict, wb_state: dict, k_to_m240: float, *,
            mode: str = "standard", contrast: int = 0, saturation: int = 0, mono: bool = False,
-           use_hsm: bool = True, out_space: str = "srgb", device: str = "auto",
+           enhance: str = "off", use_hsm: bool = True, out_space: str = "srgb", device: str = "auto",
            chunk_pixels: int = 8_000_000) -> np.ndarray:
+    if enhance not in ENHANCES:
+        raise ValueError(f"Unsupported enhance '{enhance}'. Choose off, soft, or gamut.")
     dev = resolve_device(device)
     bridge = DualDcpBridge(src, look["adobe_profile"], wb_state["white_scene"], k_to_m240, use_hsm, dev)
     g_t = as_t(wb_state["gain"], dev)
@@ -168,9 +238,22 @@ def render(cam_rgb: np.ndarray, src: DcpProfile, look: dict, wb_state: dict, k_t
     t_idx, s_idx = look_indices(mode, contrast, saturation)
     tone_t = as_t(look["tone_gain"][t_idx], dev)
     ls_t = None if mono else as_t(look["lumisat"][s_idx], dev)
+    highlight = None
+    if enhance == "soft":
+        x = np.arange(TONE_LEN, dtype=np.float64)
+        idx = np.clip(np.floor(x * look["tone_gain"][t_idx] / 2048.0).astype(np.int64), 0, GAMMA_LEN - 1)
+        highlight = LeicaHighlight(look["gamma"][idx], k_to_m240 * M240_WHITE_LEVEL)
+    srgb_to_p3_t = as_t(_SRGB_TO_P3, dev) if enhance == "gamut" else None
+    p3_to_srgb_t = as_t(np.linalg.inv(_SRGB_TO_P3), dev)
 
     def fn(c):
         cam12_wb = (torch.clamp(bridge(c), min=0.0) * g_t) * M240_WHITE_LEVEL
-        return encode_from_srgb_t(m240_kernel_t(cam12_wb, cc_t, tone_t, gamma_t, ls_t), out_space, dev)
+        res = m240_kernel_t(cam12_wb, cc_t, tone_t, gamma_t, ls_t, enhance, highlight, srgb_to_p3_t)
+        if enhance == "gamut" and not mono:
+            if out_space == "p3":
+                return srgb_oetf_t(res)
+            lin_srgb = torch.clamp(res @ p3_to_srgb_t.T, 0.0, 1.0)
+            return encode_from_srgb_t(srgb_oetf_t(lin_srgb), out_space, dev)
+        return encode_from_srgb_t(res, out_space, dev)
 
     return map_pixels(cam_rgb, fn, dev, chunk_pixels)

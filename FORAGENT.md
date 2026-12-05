@@ -46,14 +46,16 @@ AnyCam 不附带任何 Adobe 文件。每个引擎都需要两份 Adobe Standard
 - **源相机**的：拍这张 RAW 的相机，用 `--dcp` 指定；
 - **目标相机**的：引擎模拟的那台相机，运行时自动查找。
 
-| 子命令 | 自动查找的目标相机配置文件 |
+| 子命令 | 虚拟传感器 / 自动查找的目标相机配置文件 |
 |---|---|
 | `fuji` | `Fujifilm X100VI Adobe Standard.dcp` |
 | `m9` | `M9 Digital Camera Adobe Standard.dcp` |
 | `m10r` | `LEICA M10-R Adobe Standard.dcp` |
 | `m240p` | `LEICA M (Typ 240) Adobe Standard.dcp` |
+| `x2d` | `Hasselblad 100-20-Coated6 Adobe Standard.dcp` |
 | `oppo` | `OPPO Find X9 Ultra wide camera 23mm f1.5 Adobe Standard.dcp` |
-| `arri` | 不需要（只用源相机的） |
+| `film` | 不需要（只用 `RealSensor` 源配置文件进入 ProPhoto D50） |
+| `arri` | 不需要（只用 `RealSensor` 源配置文件进入 ProPhoto D50） |
 
 获取方式：安装免费的 **Adobe DNG Converter**（https://helpx.adobe.com/camera-raw/using/adobe-dng-converter.html），或 Lightroom / Camera Raw。X100VI 的配置文件需要 2024 年以后的版本。安装后配置文件位于：
 
@@ -67,10 +69,10 @@ AnyCam 依次在三处找目标相机的配置文件：环境变量 `ANYCAM_ADOB
 **核对**（Windows 示例，其他系统换成对应目录）：
 
 ```bash
-ls "C:/ProgramData/Adobe/CameraRaw/CameraProfiles/Adobe Standard" | grep -iE "X100VI|M9 Digital|M10-R|Typ 240"
+ls "C:/ProgramData/Adobe/CameraRaw/CameraProfiles/Adobe Standard" | grep -iE "X100VI|M9 Digital|M10-R|Typ 240|100-20-Coated6"
 ```
 
-应列出四个文件。缺哪个，就无法使用对应的子命令；报错信息会指出缺的文件名。
+应列出所需目标机型的配置文件。缺哪个，就无法使用对应的子命令；报错信息会指出缺的文件名。
 
 ## 3 找到源相机的配置文件
 
@@ -101,12 +103,14 @@ python run_anycam.py m240p --raw <RAW 路径> --dcp "<源相机 .dcp 路径>" --
 ```bash
 python run_anycam.py fuji  --raw X.dng --dcp S.dcp --film classic_neg --out out.jpg
 python run_anycam.py m9    --raw X.dng --dcp S.dcp --wb auto --out out.jpg
-python run_anycam.py m10r  --raw X.dng --dcp S.dcp --wb camera --out out.jpg
+python run_anycam.py m10r  --raw X.dng --dcp S.dcp --wb auto --out out.jpg
 python run_anycam.py m240p --raw X.dng --dcp S.dcp --mode vivid --wb auto --out out.jpg
+python run_anycam.py x2d   --raw X.dng --dcp S.dcp --look standard --out out.jpg
+python run_anycam.py film  --raw X.dng --dcp S.dcp --film portra400 --out out.jpg
 python run_anycam.py oppo  --raw X.dng --dcp S.dcp --out out.jpg
 ```
 
-查看每个引擎的全部挡位：`python run_anycam.py <子命令> --help`；富士的胶片名：`python run_anycam.py fuji --list-films`。
+查看每个引擎的全部挡位：`python run_anycam.py <子命令> --help`；富士的胶片名：`python run_anycam.py fuji --list-films`；FotuFilm 胶片库：`python run_anycam.py film --list-films`。
 
 通用选项：`--out`（`.jpg` / `.png` 8 位，`.tif` 16 位）、`--out-space {srgb,p3,adobe}`、`--ev`、`--denoise {off,low,medium,high}`、`--half-size`、`--device {auto,cuda,cpu}`。
 

@@ -26,6 +26,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from .light_sources import BOOSTS, extra_light
 from .lensrx import BIOTAR, STF, SUMMILUX, VARISOFT, Prescription, RealLens, ThinLens, reach_mm, rotate, spots
 
 
@@ -44,18 +45,17 @@ class Look:
     blades: int = 0          # iris blade count (0 = circle)
     roundness: float = 0.6   # 0 = straight blade edges, 1 = circle
     rx: Prescription | None = None   # a real lens: the spots are ray-traced from its prescription, the fields above are unused
-    boost: float = 8.0       # energy put into clipped highlight spots before blurring
     fine: float = 20.0       # smallest reduced radius (px) a large layer is blurred at: ripples and polygon corners need more
 
 
 LOOKS = {
     "clean":  Look("圆润：无像差，均匀圆盘", cat=0.4),
-    "creamy": Look("奶油：变迹滤镜（STF 原理），光斑由中心向外变暗，前后景都柔", apod=2.09, cat=0.4, boost=6.0),
-    "soap":   Look("肥皂泡：高级球差过校正，背景光斑一圈细亮边", sa5=0.085, cat=0.4, boost=10.0),
-    "nisen":  Look("二线性：球差过校正，背景光斑宽亮环，线条焦外成双线", sa3=0.14, cat=0.4, boost=9.0),
-    "cateye": Look("猫眼：口径蚀加重，边角光斑被挤成柠檬形", cat=0.9, boost=8.0),
-    "onion":  Look("洋葱圈：模压非球面的波纹", ring=0.22, ring_n=6, cat=0.4, boost=8.0, fine=28.0),
-    "blades": Look("叶片：七叶光圈的多边形", blades=7, roundness=0.15, cat=0.35, boost=8.0, fine=32.0),
+    "creamy": Look("奶油：变迹滤镜（STF 原理），光斑由中心向外变暗，前后景都柔", apod=2.09, cat=0.4),
+    "soap":   Look("肥皂泡：高级球差过校正，背景光斑一圈细亮边", sa5=0.085, cat=0.4),
+    "nisen":  Look("二线性：球差过校正，背景光斑宽亮环，线条焦外成双线", sa3=0.14, cat=0.4),
+    "cateye": Look("猫眼：口径蚀加重，边角光斑被挤成柠檬形", cat=0.9),
+    "onion":  Look("洋葱圈：模压非球面的波纹", ring=0.22, ring_n=6, cat=0.4, fine=28.0),
+    "blades": Look("叶片：七叶光圈的多边形", blades=7, roundness=0.15, cat=0.35, fine=32.0),
     "summilux": Look("Leitz Summilux 50 mm f/1.4（非球面之前）：按处方光线追迹", rx=SUMMILUX),
     "swirl":  Look("旋焦：Zeiss Biotar 50 mm f/1.4（1927），按处方光线追迹", rx=BIOTAR),
     "soft":   Look("柔焦：Minolta VariSoft 85 mm f/2.8，按处方光线追迹", rx=VARISOFT),
@@ -158,47 +158,142 @@ def _maxp(x: torch.Tensor, r: int) -> torch.Tensor:
     return F.max_pool2d(F.max_pool2d(x, (1, k), stride=1, padding=(0, r)), (k, 1), stride=1, padding=(r, 0))
 
 
-def refine_depth(depth: torch.Tensor, img: torch.Tensor) -> torch.Tensor:
-    """Turn the soft depth steps of the model into sharp ones that sit on the image edges.
+MODEL_SIDE = 1536       # Depth Pro sees the whole photo as a square of this side
+EDGE_MODEL_PX = 10      # how far, in the model's own pixels, its outlines may lie from the picture's edges
+SAMPLES = 256           # neighbours each uncertain pixel consults (a sunflower over a disc reaching past the band)
+NBINS = 64              # bins of the histogram a weighted quantile is read from
 
-    Between an object and what lies behind it the model gives a ramp of depths that exist nowhere in the scene; blurred as
-    such they tear thin objects (ropes, twigs) apart. Each pixel of a ramp takes the depth of one of the real surfaces
-    around it: the weighted median of the trusted neighbours, weighted by colour and distance, so that corners where three
-    surfaces meet are resolved too. Continuous slopes (ground, walls) are left alone.
+
+def refine_depth(depth: torch.Tensor, img: torch.Tensor, cap: torch.Tensor | None = None, islands: bool = True) -> torch.Tensor:
+    """Put the depth steps of the model where the picture's edges are.
+
+    The model sees the photo at MODEL_SIDE pixels: near a step it cannot tell, within some EDGE_MODEL_PX of its pixels,
+    which surface a pixel belongs to. It fattens outlines (a halo of background around hair keeps the subject's depth, the
+    sky between twigs takes the twigs'), makes them wobble, and puts ramps of depths that exist nowhere in the scene between
+    surfaces. Within that band of every step its word counts for nothing; the picture decides.
+
+    The surfaces around a pixel are known from outside the band (plateaus inside the band count a little, so twigs thinner
+    than the band keep each other). A pixel in the band takes the depth of the neighbours that look like it: the median of their
+    depths weighted by colour likeness, distance and trust, which sorts any number of surfaces (twig, trunk, sky) and, where
+    colours cannot be told apart, follows the surface that surrounds it (a sliver of trunk stays trunk, grass beside hair stays
+    backdrop). A colour that nothing around explains and that lies between the nearest surface's and the one behind is a mixture (a hair, an antialiased outline, the soft fringe of an object
+    the photo already shows out of focus): it carries the nearest surface's light and goes with it, which must blur with it;
+    left behind it would stay a sharp seam. Continuous slopes are left alone.
+    cap: blur radius (px) the photo itself has at each pixel (its own depth of field); an object out of focus in the photo
+    spills that far over its surroundings, so the band reaches at least so far.
     depth (1,1,H,W) metres, img (1,3,H,W) linear.
     """
     H, W = depth.shape[-2:]
     k = max(H, W) / 3072
     r = max(2, round(5 * k))
+    band = max(r, round(EDGE_MODEL_PX * max(H, W) / MODEL_SIDE))
     g = img.clamp(0, 1) ** (1 / 2.2)
-    ld = torch.log(depth.clamp_min(0.05))
+    ld = torch.log(depth.nan_to_num(1e4).clamp(0.05, 1e4))         # skies may come as inf
     mx, mn = _maxp(ld, r), -_maxp(-ld, r)
     gap = mx - mn
     gap2 = _maxp(ld, 2 * r) + _maxp(-ld, 2 * r)
-    step = (gap2 < 1.6 * gap) & (gap > 0.09)                      # a slope doubles with the window, a step does not
-    t = (ld - mn) / gap.clamp_min(1e-4)                           # 0 nearest .. 1 farthest surface in the window
-    local = _maxp(ld, 1) + _maxp(-ld, 1)
-    ramp = _maxp((local > 0.08 * gap).float(), 1) > 0
-    trust = ((local < 0.04 * gap) | (local < 0.01) | (t < 0.12) | (t > 0.88))[0, 0].flatten()
-    todo = (step & ramp)[0, 0].flatten().nonzero()[:, 0]
+    step = ((gap2 < 1.6 * gap) & (gap > 0.09)).float()             # a slope doubles with the window, a step does not
+    zone = _maxp(step, band) > 0
+    reach = band
+    if cap is not None:                                             # the spill of what the photo shows out of focus
+        cap = _maxp(cap, r)
+        rad = 2 * band
+        while rad <= 8 * band and float(cap.max()) > rad / 2:
+            zone |= _maxp(step * (cap > rad / 2).float(), rad) > 0
+            reach, rad = rad, 2 * rad
+    todo = zone[0, 0].flatten().nonzero()[:, 0]
     if todo.numel() == 0:
         return depth
-    R = max(3, round(7 * k))
-    off = [(y, x) for y in range(-R, R + 1) for x in range(-R, R + 1) if y * y + x * x <= R * R and (y + x) % 2 == 0]
-    oy = torch.tensor([o[0] for o in off], device=ld.device)
-    ox = torch.tensor([o[1] for o in off], device=ld.device)
-    ws = -(oy * oy + ox * ox).float() / (2 * (3.5 * k) ** 2)
+    R = band + reach
+    big = (_maxp(ld, R) + _maxp(-ld, R)).clamp_min(0.09)[0, 0].flatten()   # depth range across the band
+    local = _maxp(ld, 1) + _maxp(-ld, 1)
+    t = (ld - mn) / gap.clamp_min(1e-4)                              # 0 nearest .. 1 farthest surface in the window
+    ramp = (_maxp((local > 0.08 * gap).float(), 1) > 0) & (local > 0.01) & (t > 0.12) & (t < 0.88)   # the ends of a ramp are the surfaces
+    trust = torch.where(zone, torch.where(ramp, 0.0, 0.15), 1.0)[0, 0].flatten()
+    i_ = torch.arange(SAMPLES, device=ld.device, dtype=torch.float32) + 0.5
+    rad, ang = R * (i_ / SAMPLES).sqrt(), i_ * 2.399963
+    oy, ox = (rad * ang.sin()).round().long(), (rad * ang.cos()).round().long()
+    ws = torch.exp(-(rad * rad) / (2 * (0.6 * R) ** 2))
     col, flat, out = g[0].flatten(1), ld.flatten(), ld.flatten().clone()
-    for i in todo.split(400_000):
+    for i in todo.split(max(1, 30_000_000 // SAMPLES)):
         nb = (i // W)[:, None].add(oy).clamp(0, H - 1) * W + (i % W)[:, None].add(ox).clamp(0, W - 1)
-        d2 = sum((c[nb] - c[i][:, None]) ** 2 for c in col)
-        dt = (flat[nb] - flat[i][:, None]) / gap[0, 0].flatten()[i][:, None]   # the model's own opinion counts too
-        w = torch.exp(ws - d2 / 0.006 - dt * dt / 0.12) * trust[nb] + 1e-12 * trust[nb]
-        v, order = flat[nb].sort(1)
-        cum = w.gather(1, order).cumsum(1)
-        j = (cum < 0.5 * cum[:, -1:]).sum(1, keepdim=True).clamp_max(len(off) - 1)
-        out[i] = torch.where(cum[:, -1] > 0, v.gather(1, j)[:, 0], flat[i])
-    return torch.exp(out.view(1, 1, H, W))
+        d, w = flat[nb], ws * trust[nb]
+        k2 = torch.exp(-((col[:, nb] - col[:, i][:, :, None]) ** 2).sum(0) / 0.006)   # colour likeness to each neighbour
+        lo0, hi0 = d.min(1).values, d.max(1).values
+
+        span = (hi0 - lo0).clamp_min(1e-6)
+        bins = ((d - lo0[:, None]) / span[:, None] * NBINS).floor().clamp(0, NBINS - 1).long()
+
+        def quant(wt, q):                                            # weighted quantile of the neighbours' depths: a histogram
+            h = torch.zeros(wt.shape[0], NBINS, device=wt.device).scatter_add_(1, bins, wt)   # of NBINS bins between their
+            c = h.cumsum(1)                                          # extremes, linear within the bin (one pass on a GPU)
+            need = q * c[:, -1:]
+            k = (c < need).sum(1, keepdim=True).clamp(0, NBINS - 1)
+            prev = torch.where(k > 0, c.gather(1, (k - 1).clamp_min(0)), torch.zeros_like(need))
+            frac = ((need - prev) / h.gather(1, k).clamp_min(1e-12)).clamp(0, 1)
+            return lo0 + (k[:, 0] + frac[:, 0]) * span / NBINS
+        explained = (w * k2).sum(1) / w.sum(1).clamp_min(1e-6)
+        prior = torch.exp(-((d - flat[i][:, None]) / big[i][:, None]) ** 2 / 0.5)    # the model's word, weak but not nothing
+        # a colour nothing explains goes with the nearest surface only if it is a blend of that surface and the one behind
+        dn = quant(w, 0.2)
+        is_n = (d <= dn[:, None] + 0.1 * big[i][:, None]).float()
+        cs = col[:, nb]
+        cn = (cs * w * is_n).sum(2) / (w * is_n).sum(1).clamp_min(1e-6)
+        cf = (cs * w * (1 - is_n)).sum(2) / (w * (1 - is_n)).sum(1).clamp_min(1e-6)
+        ax = cn - cf
+        L2 = (ax * ax).sum(0).clamp_min(1e-6)
+        a = ((col[:, i] - cf) * ax).sum(0) / L2
+        off = ((col[:, i] - cf - a * ax) ** 2).sum(0)
+        blend = (a > 0.1) & (a < 1.2) & (off < 0.25 * L2)
+        pick = torch.where(explained > 0.05, quant(w * k2 * prior, 0.5), torch.where(blend, dn, flat[i]))
+        # the model is overruled only where the picture is decisive: the colour must be clearly more at home on the surface
+        # picked than on the model's own (each judged by its own samples, so the trust given to the band does not vote)
+        def at_home(z):
+            on = w * ((d - z[:, None]).abs() < 0.1 * big[i][:, None]).float()
+            return (on * k2).sum(1) / on.sum(1).clamp_min(1e-6), on.sum(1)
+        l_pick, n_pick = at_home(pick)
+        l_own, n_own = at_home(flat[i])
+        keep = (explained > 0.05) & (n_own > 1e-3) & (l_pick < 3 * l_own)
+        pick = torch.where(keep, flat[i], pick)
+        ok = (w.sum(1) > 1e-3) & (hi0 - lo0 >= 0.09)                 # no step within reach: nothing to decide
+        out[i] = torch.where(ok, pick, flat[i])
+    # a pixel moved to another surface must hang together with that surface: a piece cut off from it (a speck of subject
+    # floating in the backdrop) has nothing to say it belongs there and keeps the model's depth
+    out = out.view(1, 1, H, W)
+    return torch.exp(_drop_islands(out, ld, gap) if islands else out)
+
+
+def _drop_islands(out: torch.Tensor, ld: torch.Tensor, gap: torch.Tensor) -> torch.Tensor:
+    """Pieces of refine_depth's moves that do not touch the surface they were moved to go back to the model's depth (log)."""
+    H, W = out.shape[-2:]
+    moved = ((out - ld).abs() > 0.5 * gap.clamp_min(0.09))[0, 0]
+    if moved.any():
+        import cv2
+        n, lab = cv2.connectedComponents(moved.cpu().numpy().astype("uint8"), connectivity=8)
+        lab = torch.from_numpy(lab).to(ld.device)
+        pad = F.pad(out, (1, 1, 1, 1), mode="replicate")[0, 0]
+        still = F.pad((~moved).float()[None, None], (1, 1, 1, 1))[0, 0]
+        held = torch.zeros_like(moved)
+        for dy in (0, 1, 2):
+            for dx in (0, 1, 2):
+                if dy == 1 and dx == 1:
+                    continue
+                q, u = pad[dy:dy + H, dx:dx + W], still[dy:dy + H, dx:dx + W] > 0
+                held |= u & ((q - out[0, 0]).abs() < 0.25 * gap[0, 0].clamp_min(0.09))
+        ok_lab = torch.zeros(n, dtype=torch.bool, device=ld.device)
+        ok_lab[lab[held & moved]] = True
+        out = torch.where((moved & ~ok_lab[lab])[None, None], ld, out)
+    return out
+
+
+def focus_at_point(depth: torch.Tensor, at: tuple[float, float]) -> float:
+    """Focus distance at a point (x, y in 0..1 of the upright picture): the nearer half of a small window there, so a point
+    on an outline takes the object, not what lies behind it."""
+    H, W = depth.shape[-2:]
+    x, y = int(min(max(at[0], 0), 1) * (W - 1)), int(min(max(at[1], 0), 1) * (H - 1))
+    r = max(2, round(0.006 * max(H, W)))
+    win = depth[0, 0, max(0, y - r):y + r + 1, max(0, x - r):x + r + 1].flatten()
+    return float(win.quantile(0.25))
 
 
 def auto_focus_m(depth: torch.Tensor, img_lin: torch.Tensor) -> float:
@@ -219,7 +314,7 @@ def auto_focus_m(depth: torch.Tensor, img_lin: torch.Tensor) -> float:
     yy = ((torch.arange(H, device=w.device, dtype=torch.float32) + 0.5) / H - 0.5).view(-1, 1)
     xx = ((torch.arange(W, device=w.device, dtype=torch.float32) + 0.5) / W - 0.5).view(1, -1)
     w = w * torch.exp(-(xx * xx + yy * yy) / (2 * 0.22 ** 2))
-    ld = torch.log(depth.clamp_min(0.05))
+    ld = torch.log(depth.nan_to_num(1e4).clamp(0.05, 1e4))         # skies may come as inf
     lo, hi, bins = math.log(0.1), math.log(100.0), 112
     idx = ((ld - lo) / (hi - lo) * bins).long().clamp(0, bins - 1)
     hist = torch.bincount(idx.flatten(), weights=w.flatten(), minlength=bins)
@@ -298,31 +393,6 @@ def behind(img: torch.Tensor, c: torch.Tensor, reach: torch.Tensor) -> tuple[tor
         use &= up(cb4, "nearest") > c + 1.0
         col, cb, m = torch.where(use, up(col4, "nearest"), col), torch.where(use, up(cb4, "nearest"), cb), torch.maximum(m, use.float())
     return col, cb, m
-
-
-def _long(m: torch.Tensor, length: int) -> torch.Tensor:
-    """What of the bright mask m (1, 1, H, W) belongs to a straight run of at least `length` px in one of 8 directions
-    (morphological opening with line elements): tubes, letters and windows, but not points, however densely they hang."""
-    H, W = m.shape[-2:]
-    out = torch.zeros_like(m)
-
-    def shift(x, dy, dx):
-        y = torch.zeros_like(x)
-        a, b = max(dy, 0), max(dx, 0)
-        c, d = max(-dy, 0), max(-dx, 0)
-        y[..., a:H - c, b:W - d] = x[..., c:H - a, d:W - b]
-        return y
-    for k in range(8):
-        dy, dx = math.sin(k * math.pi / 8), math.cos(k * math.pi / 8)
-        y = m
-        for op, sgn in ((torch.minimum, 1), (torch.maximum, -1)):              # erosion, then dilation back along the line
-            n = 1
-            while n < length:
-                t = min(n, length - n)
-                y = op(y, shift(y, sgn * round(t * dy), sgn * round(t * dx)))
-                n += t
-        out = torch.maximum(out, y)
-    return out
 
 
 def clip_level(cam_rgb: np.ndarray) -> float:
@@ -620,10 +690,13 @@ def _layer_weight(c_t: torch.Tensor, lo: float, c: float, hi: float) -> torch.Te
 
 def render(lin: np.ndarray, depth_m: np.ndarray, look: Look, lens: Lens, focus_m: float | None = None, *,
            work_long: int = 3072, white: float = 1.0, wb: np.ndarray | None = None, flip: int = 0,
-           photo_focal: float | None = None, device: str | torch.device = "cuda") -> tuple[np.ndarray, dict]:
+           photo_focal: float | None = None, photo_fnum: float | None = None, boost: str = "moderate",
+           focus_at: tuple[float, float] | None = None, device: str | torch.device = "cuda") -> tuple[np.ndarray, dict]:
     """lin: (H,W,3) float32 scene-linear in sensor orientation; depth_m: (h,w) metres, upright (any size); flip: the LibRaw
     orientation code turning the sensor frame upright (the frame is turned on the GPU, rendered upright and turned back).
-    photo_focal: 35 mm-equivalent focal length of the photo (see to_lens_scale).
+    photo_focal, photo_fnum: 35 mm-equivalent focal length and f-number of the photo (see to_lens_scale); with both, the depth
+    of field the photo already has is taken into account: outlines of what it shows out of focus, and only the blur it lacks is added. boost: light-source compensation
+    (light_sources.BOOSTS or "off"). focus_at: (x, y) in 0..1 of the upright picture to focus on, instead of the automatic choice.
     Returns the bokeh image (H,W,3) in sensor orientation, and info."""
     dev = torch.device(device)
     k_turn = {3: 2, 5: 1, 8: 1, 6: 3}.get(flip, 0)              # quarter turns of orient_np
@@ -639,11 +712,21 @@ def render(lin: np.ndarray, depth_m: np.ndarray, look: Look, lens: Lens, focus_m
         img = _reconstruct_clipped(small, wb)
         depth = F.interpolate(torch.from_numpy(depth_m.astype(np.float32)).to(dev)[None, None], size=(Hw, Ww),
                               mode="bilinear", align_corners=False)
-        depth = refine_depth(depth, img)
+        shot = Lens("photo", photo_focal, photo_fnum) if photo_focal and photo_fnum else None
+        if shot:                                                  # where the photo itself is sharp: its own focus
+            shot_focus = auto_focus_m(depth, img)
+            depth = refine_depth(depth, img, coc_radius_px(depth, shot_focus, shot, max(Hw, Ww)).abs())
+        else:
+            depth = refine_depth(depth, img)
+        if focus_m is None and focus_at is not None:
+            focus_m = focus_at_point(depth, focus_at)
         if focus_m is None:
             focus_m = auto_focus_m(depth, img)
         seen_depth, lens_focus = to_lens_scale(depth, focus_m, photo_focal, lens)
         coc = coc_radius_px(seen_depth, lens_focus, lens, max(Hw, Ww))
+        if shot:                                                  # blurs add up in quadrature: add only what the photo lacks
+            had = coc_radius_px(depth, shot_focus, shot, max(Hw, Ww))
+            coc = torch.sign(coc) * (coc * coc - had * had).clamp_min(0).sqrt()
         optic = _optic(look, lens, lens_focus, dev)
         centers = [c * min(1.0, max(Hw, Ww) / 3072.0) for c in LAYER_CENTERS]
         rmax = centers[-1]
@@ -656,23 +739,14 @@ def render(lin: np.ndarray, depth_m: np.ndarray, look: Look, lens: Lens, focus_m
         signed = _fit_centers(signed, c_t)
         n = len(signed)
 
-        # highlight energy boost map (small clipped spots only)
-        h = ((img.amax(1, keepdim=True) - 0.80) / 0.20).clamp(0, 1)
-        h = h * h * (3 - 2 * h)
-        # points only: a tube or a window is long in some direction, and a narrow part of it is no point
-        bright = ((img.amax(1, keepdim=True) - 0.35) / 0.2).clamp(0, 1)
-        q = F.max_pool2d(bright, 2, ceil_mode=True)
-        tube = _maxp(_long(q, max(6, int(0.026 * max(Hw, Ww)) // 2)), 2)
-        spot = h * (1 - F.interpolate(tube, scale_factor=2, mode="nearest")[..., :Hw, :Ww])
-        boosted_gain = 1.0 + look.boost * spot                                                  # (1,1,H,W)
+        # light sources: the energy their clipped cores lost (the film engine's light-source compensation), white-balanced space
+        g_wb = torch.as_tensor(np.asarray(wb, np.float32)[:3] / float(wb[1]) if wb is not None else np.ones(3, np.float32), device=dev).view(1, 3, 1, 1)
+        extra = extra_light(small * g_wb, BOOSTS[boost]) / g_wb if boost != "off" else torch.zeros_like(img)
 
-        er = max(2, int(round(0.0016 * max(Hw, Ww))))            # width of the band along an edge where the two sides' colours mix
         ppm = max(Hw, Ww) / 36.0
         rest = reach_mm(optic.maps(0.0, [0.0, 14.0])) * ppm if optic else 0.0                  # spread of the lens in focus
         hid, c_h, m_h = behind(img, c_t, torch.maximum(c_t.abs(), torch.full_like(c_t, min(rest, 200.0))) + 2.0)
         c_h = c_h.clamp(-rmax, rmax)
-        # along a nearer object a blurred pixel carries some of that object's colour: it counts as covered, its colour hardly
-        trust = 1.0 - 0.95 * ((c_t + _maxp(-c_t, er) - 2.0) / 4.0).clamp(0, 1) * ((c_t.abs() - 2.0) / 4.0).clamp(0, 1)
         sc = torch.tensor(signed, device=dev, dtype=torch.float32)
 
         def place(c):                                             # position in the sequence of layers
@@ -698,8 +772,8 @@ def render(lin: np.ndarray, depth_m: np.ndarray, look: Look, lens: Lens, focus_m
             hi = signed[j + 1] if j < n - 1 else c + 1e9
             w_j = _layer_weight(c_t, lo, c, hi)                   # triangular weight: linear between the neighbours' centres
             h_j = _layer_weight(c_h, lo, c, hi) * m_h
-            v = trust * w_j
-            data = img * boosted_gain if r > 1.5 or optic else img
+            v = w_j                                               # pixels mixing a nearer object's light belong to it (refine_depth)
+            data = img + extra if r > 1.5 or optic else img
             pa = torch.cat([data * v + hid * h_j, v + h_j, w_j + h_j], 1)
             if r < 0.3 and not optic:
                 soft = _gauss(pa, 0.7)                            # sharp outlines: antialiased, not stair-stepped
@@ -728,7 +802,10 @@ def render(lin: np.ndarray, depth_m: np.ndarray, look: Look, lens: Lens, focus_m
         if scale < 1:
             out = F.interpolate(acc, size=(H, W), mode="bicubic", align_corners=False)
             base = F.interpolate(img, size=(H, W), mode="bicubic", align_corners=False)
-            g = F.interpolate(vis.clamp(0, 1), size=(H, W), mode="bilinear", align_corners=False)
+            # the photo's detail at a pixel is the detail of what that pixel shows: it may return only where that is itself in
+            # focus. Beside a blurred twig the sharp trunk is seen, but the pixel shows the twig's edge, which must not come back
+            own = (1.0 - c_t.abs() / 1.5).clamp(0, 1)
+            g = F.interpolate((vis * own).clamp(0, 1), size=(H, W), mode="bilinear", align_corners=False)
             if optic:                                             # fine detail only as far as the lens itself resolves it
                 p = spots(optic.maps(0.0, [0.0]), max(Hw, Ww) / 36.0, 260)[0, 1]
                 m = p.shape[-1] // 2
@@ -740,13 +817,14 @@ def render(lin: np.ndarray, depth_m: np.ndarray, look: Look, lens: Lens, focus_m
         if k_turn:
             out = torch.rot90(out, -k_turn, (2, 3))
         out = out[0].permute(1, 2, 0).contiguous().cpu().numpy()
-    return out, {"focus_m": focus_m, "work": (Ww, Hw), "scale": scale, "layers": layers,
+    return out, {"depth": depth, "focus_m": focus_m, "work": (Ww, Hw), "scale": scale, "layers": layers,
                                     "coc_range": (float(c_t.min()), float(c_t.max()))}
 
 
 def apply(cam_rgb: np.ndarray, flip: int, wb: np.ndarray, depth_m: np.ndarray, look: str, lens: str,
           focus_m: float | None, device: str | torch.device, fnum: float | None = None,
-          photo_focal: float | None = None) -> tuple[np.ndarray, dict]:
+          photo_focal: float | None = None, boost: str = "moderate", focus_at: tuple[float, float] | None = None,
+          photo_fnum: float | None = None) -> tuple[np.ndarray, dict]:
     """Bokeh stage for an AnyCam frame: sensor-orientation linear camera RGB in, the same out.
 
     depth_m is upright (as the photo is viewed). The stage sits on the source camera's linear RGB; the dual-DCP
@@ -754,5 +832,5 @@ def apply(cam_rgb: np.ndarray, flip: int, wb: np.ndarray, depth_m: np.ndarray, l
     the blur itself, and every engine then receives a frame that already carries the optics.
     """
     lk, ln = at_aperture(LOOKS[look], LENSES[lens], fnum)
-    out, info = render(cam_rgb, depth_m, lk, ln, focus_m, white=clip_level(cam_rgb), wb=wb, flip=flip, photo_focal=photo_focal, device=device)
+    out, info = render(cam_rgb, depth_m, lk, ln, focus_m, white=clip_level(cam_rgb), wb=wb, flip=flip, photo_focal=photo_focal, photo_fnum=photo_fnum, boost=boost, focus_at=focus_at, device=device)
     return out, {**info, "lens": ln.label}

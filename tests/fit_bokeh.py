@@ -48,7 +48,7 @@ def score(mod, data):
     """mean error over the scenes: the plain mean plus the worst thousandth, which is what one sees as a flaw."""
     res = []
     for p, d, t in data:
-        o = torch.from_numpy(mod.render(p.permute(1, 2, 0).cpu().numpy().copy(), d.cpu().numpy(), T.DISC, T.LENS, T.ZF)[0]).to(DEV).permute(2, 0, 1)
+        o = torch.from_numpy(mod.render(p.permute(1, 2, 0).cpu().numpy().copy(), d.cpu().numpy(), T.DISC, T.LENS, T.ZF, boost="off")[0]).to(DEV).permute(2, 0, 1)
         e = (T.gam(o) - T.gam(t)).abs().amax(0).flatten(); res.append((float(e.mean()), float(e.kthvalue(int(e.numel() * .999))[0])))
     m = torch.tensor(res); return float(m[:, 0].mean()), float(m[:, 1].mean())
 

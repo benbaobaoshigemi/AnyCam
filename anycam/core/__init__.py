@@ -1,1 +1,1 @@
-"""Shared RAW decoding, Adobe DCP, dual-DCP bridge, GPU HueSatMap, denoise and output encoding."""
+"""Shared RAW decoding, Adobe DCP, RealSensor->VirtualSensor DualDcpBridge, GPU HueSatMap, denoise and output encoding."""

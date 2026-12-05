@@ -19,7 +19,7 @@ H, W, N = 768, 1024, 700
 DEV = "cuda"
 LENS, ZF = K.LENSES["50"], 0.5
 KMAX = LENS.focal_mm ** 2 / (2 * LENS.fnum) / (ZF * 1000 - LENS.focal_mm) * W / 36      # px of blur at infinity
-DISC = K.Look("test", cat=0.0, boost=0.0)
+DISC = K.Look("test", cat=0.0)
 yy, xx = torch.meshgrid(torch.arange(H, device=DEV).float(), torch.arange(W, device=DEV).float(), indexing="ij")
 
 
@@ -52,7 +52,7 @@ def shot(objs):
 
 
 def render(photo, dep, look=DISC):
-    out, _ = K.render(photo.permute(1, 2, 0).cpu().numpy().copy(), dep.cpu().numpy(), look, LENS, ZF)
+    out, _ = K.render(photo.permute(1, 2, 0).cpu().numpy().copy(), dep.cpu().numpy(), look, LENS, ZF, boost="off")          # the scenes record their lights unclipped
     return torch.from_numpy(out).to(DEV).permute(2, 0, 1)
 
 
@@ -114,6 +114,20 @@ if __name__ == "__main__":
             o = render(p, d, K.LOOKS[ln]); m = int(600 - 1.6 * abs(hi_) - 14); check(f"nothing shines through a slanted wall, {ln}, blur {lo_}..{hi_}", float((o[1, 40:-40, 20:m] - .02).max()), .004)
     # light is neither lost nor made
     pt = torch.zeros(3, H, W, device=DEV) + .001; pt[:, 380:386, 500:506] = .7; o = render(pt, depth_of(one * 30)); check("energy of a point of light", abs(float((o - .001).sum() / (pt - .001).sum()) - 1), .02)
+    # light-source compensation (the film engine's): nothing where nothing clips, little for a clipped sheet, much for a small lamp,
+    # and a white-clipped coloured lamp gets its colour from its glare
+    from anycam.core.light_sources import BOOSTS, extra_light
+    sc = torch.full((1, 3, H, W), .05, device=DEV); sc[..., :, :] += .02 * torch.rand(1, 3, H, W, device=DEV, generator=torch.Generator(DEV).manual_seed(1))
+    glare = torch.exp(-((xx - 500) ** 2 + (yy - 380) ** 2) / (2 * 14 ** 2))
+    lamp = sc + torch.tensor([.9, .35, .12], device=DEV).view(1, 3, 1, 1) * glare * 2.2
+    lamp[..., (xx - 500) ** 2 + (yy - 380) ** 2 < 36] = 1.0
+    lamp = lamp.clamp(max=1.0)
+    sheet = sc.clone(); sheet[..., 100:600, 200:900] = 1.0
+    for name, pic, test in (("nothing clipped, nothing added", sc, lambda e: float(e.sum()) == 0),
+                            ("a clipped white sheet gets little", sheet, lambda e: float(e.sum() / 3 / (sheet.amin(1) >= 1).sum()) < 0.5),
+                            ("a small clipped lamp gets several times its energy", lamp, lambda e: float(e.sum() / 3 / (lamp.amin(1) >= 1).sum()) > 3),
+                            ("its colour comes from the glare", lamp, lambda e: float(e[0, 0].sum() / e[0, 2].sum()) > 2)):
+        ok = all(test(extra_light(pic, BOOSTS[k])) for k in BOOSTS); bad += not ok; print(("ok  " if ok else "BAD ") + name)
     if len(sys.argv) > 1:
         import cv2
         s = F.interpolate(torch.cat(tiles, 1)[None], scale_factor=.25, mode="area")[0].permute(1, 2, 0).cpu().numpy()[..., ::-1]

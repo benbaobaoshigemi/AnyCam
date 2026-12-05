@@ -15,6 +15,21 @@ DEFAULT_M240_AWB = Path(__file__).resolve().parent.parent.parent / "assets" / "m
 WHITE_LEVEL = 15000.0
 RAW_MAX = 16383.0
 
+PRESET_NAMES = {
+    "daylight": 0,
+    "cloudy": 1,
+    "shade": 2,
+    "tungsten": 3,
+    "fluoro_warm": 4,
+    "fluoro_cool": 5,
+    "flash": 6,
+}
+
+KELVIN_STEPS = np.array(
+    list(range(2000, 5001, 100)) + list(range(5200, 8001, 200)) + list(range(8300, 13101, 300)),
+    dtype=np.float64,
+)
+
 # cluster 1..14 -> BV curve column
 _BV_COLUMN = {1: 0, 2: 1, 3: 0, 4: 2, 5: 3, 6: 0, 7: 4, 8: 0, 9: 6, 10: 5, 11: 5, 12: 5, 13: 5, 14: 5}
 _CENTROID = (1, 2, 4, 5, 7, 9, 10, 11, 12, 13, 14)
@@ -71,7 +86,7 @@ class Awb:
         p = i16(16)
         self.presets = [(p[2 * i], p[2 * i + 1]) for i in range(8)]
         k = i16(128)
-        self.kelvin = [(k[2 * i], k[2 * i + 1]) for i in range(64)]
+        self.kelvin_xy = [(k[2 * i], k[2 * i + 1]) for i in range(64)]
         self.z0, self.locus = i16(3), i16(7)
         self.thresh, self.calib = u16(6), u16(8)
         nx = i32(1)[0]
@@ -146,8 +161,20 @@ class Awb:
         by = ((yc - y1) * syg + b1 * 4) >> 6
         return (0 if rx <= 0 else min(2000, 0x10000 // rx), 256, 0 if by <= 0 else min(2000, 0x10000 // by))
 
-    def preset(self, index: int) -> tuple[int, int]:
-        return self.presets[max(0, min(7, int(index)))]
+    def preset(self, index_or_name: int | str) -> tuple[int, int]:
+        idx = PRESET_NAMES[index_or_name.strip().lower()] if isinstance(index_or_name, str) else int(index_or_name)
+        return self.presets[max(0, min(7, idx))]
+
+    def kelvin(self, k: float) -> tuple[int, int]:
+        kc = float(np.clip(k, KELVIN_STEPS[0], KELVIN_STEPS[-1]))
+        i = 0
+        while i < len(KELVIN_STEPS) - 2 and KELVIN_STEPS[i + 1] < kc:
+            i += 1
+        a, b = float(KELVIN_STEPS[i]), float(KELVIN_STEPS[i + 1])
+        t = 0.0 if kc <= a else (kc - a) / (b - a)
+        x = int(round(self.kelvin_xy[i][0] + (self.kelvin_xy[i + 1][0] - self.kelvin_xy[i][0]) * t))
+        y = int(round(self.kelvin_xy[i][1] + (self.kelvin_xy[i + 1][1] - self.kelvin_xy[i][1]) * t))
+        return x, y
 
     # ---------------------------------------------------------------- auto
     def run(self, blocks: np.ndarray, bv: int) -> tuple[tuple[int, int, int], tuple[int, int]]:

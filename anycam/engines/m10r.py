@@ -15,19 +15,21 @@ import numpy as np
 import torch
 
 from ..core.bridge import DualDcpBridge
-from ..core.color import BRADFORD, BRADFORD_INV, XYZ_D50, cct_duv, parse_wb_cct_duv, white_xyz_from_cct_duv
+from ..core.color import ACR3_GREY_IN, BRADFORD, BRADFORD_INV, XYZ_D50, cct_duv, parse_wb_cct_duv, white_xyz_from_cct_duv
 from ..core.dcp import DcpProfile, find_adobe_standard
 from ..core.gpu import as_t, map_pixels, resolve_device
 from ..core.output import encode_from_srgb_t
 from ..core.raw import RawFrame
 
 DEFAULT_M10R_LOOK = Path(__file__).resolve().parent.parent.parent / "assets" / "m10r" / "leica_m10r.bin"
-BE_M10R = 0.0
+BE_M10R = 0.75
 M10R_WHITE_LEVEL = 15000.0
 TONE_LEN = 10240
 DG_LEN = 32768
 
 M10R_DCP = "LEICA M10-R Adobe Standard.dcp"
+
+from .m10r_awb import PRESET_NAMES, M10rAwb, blocks_of_means, sample_windows
 
 
 def decode_m10r_bin(path: Path = DEFAULT_M10R_LOOK, dcp_hint: Path | None = None) -> dict:
@@ -76,7 +78,14 @@ def decode_m10r_bin(path: Path = DEFAULT_M10R_LOOK, dcp_hint: Path | None = None
 
 def exposure(frame: RawFrame, src: DcpProfile, ev: float) -> float:
     src_base_ev = frame.raw_base_ev(raf_input_scale=True) + src.baseline_ev
-    return float(2.0 ** (ev + src_base_ev - BE_M10R))
+    return float(2.0 ** (ev + src_base_ev - BE_M10R) * (0.18 / ACR3_GREY_IN))
+
+
+def metered_bv(frame: RawFrame) -> int:
+    """Metered BV x 256 of the frame (APEX, the source's own raw exposure base)."""
+    if frame.ev100 is None:
+        return 1500
+    return round((frame.ev100 + frame.raw_base_ev(raf_input_scale=True) - 5.0) * 256)
 
 
 def compute_cc0(look: dict, white_fw_xyz: np.ndarray, cct_fw: float) -> np.ndarray:
@@ -89,14 +98,97 @@ def compute_cc0(look: dict, white_fw_xyz: np.ndarray, cct_fw: float) -> np.ndarr
     return look["xyz_to_pro"] @ np.linalg.inv(ab @ ca) @ np.diag(asn)
 
 
-def solve_wb(src: DcpProfile, src_neutral: np.ndarray, wb_spec: str, look: dict) -> dict:
+def _auto(cam_rgb: np.ndarray, src: DcpProfile, adobe: DcpProfile, white: np.ndarray, k_to_m10r: float, bv: int,
+          awb: M10rAwb, use_hsm: bool, device: str) -> dict:
+    """Run M10-R AWB once on its 64x64 windows of the Virtual M10-R raw bridged under `white`."""
+    dev = resolve_device(device)
+    H, W, _ = cam_rgb.shape
+    ys, xs, wy, wx = sample_windows(H, W)
+    patches = np.stack([cam_rgb[y0:y0 + wy, x0:x0 + wx] for y0 in ys for x0 in xs], axis=0)
+    patches_t = torch.from_numpy(np.ascontiguousarray(patches.reshape(-1, 3))).to(device=dev, dtype=torch.float32)
+    with torch.no_grad():
+        bridge = DualDcpBridge(src, adobe, white, k_to_m10r, use_hsm, dev, inverse="iterate", rounds=24)
+        means = bridge(patches_t).reshape(4096, wy * wx, 3).mean(dim=1).cpu().numpy()
+        r_blk, g_blk, b_blk = blocks_of_means(means)
+        gains, xy = awb.run(r_blk, g_blk, b_blk, bv + 256, mode=1)
+    return {"white": white, "gains": gains, "xy": xy}
+
+
+def solve_wb(src: DcpProfile, src_neutral: np.ndarray, wb_spec: str, look: dict, *, cam_rgb: np.ndarray | None = None,
+             k_to_m10r: float = 1.0, bv: int = 1500, use_hsm: bool = True, device: str = "auto",
+             awb: M10rAwb | None = None) -> dict:
+    """Resolve M10-R gain and dynamic CC0 for camera / auto / preset / Kelvin / manual CCT,Duv."""
     adobe = look["adobe_profile"]
     fw = look["fw_profile"]
-    mode, cct_in, duv_in = parse_wb_cct_duv(wb_spec)
+    white_scene, cct_scene = src.white_of_neutral(src_neutral)
+    _, duv_scene = cct_duv(white_scene)
+    spec = wb_spec.strip().lower()
 
+    if spec == "auto":
+        if cam_rgb is None:
+            raise ValueError("--wb auto needs the frame")
+        awb_obj = awb or M10rAwb()
+        r = _auto(cam_rgb, src, adobe, white_scene, k_to_m10r, bv, awb_obj, use_hsm, device)
+        neutral = np.array([256.0 / r["gains"][0], 1.0, 256.0 / r["gains"][2]], dtype=np.float64)
+        gain = 1.0 / neutral
+        white_fw, cct_fw = fw.white_of_neutral(neutral)
+        _, duv_fw = cct_duv(white_fw)
+        return {
+            "mode": "auto",
+            "white_scene": white_scene,
+            "cct_scene": float(cct_scene),
+            "duv_scene": float(duv_scene),
+            "white_fw": white_fw,
+            "cct_fw": float(cct_fw),
+            "duv_fw": float(duv_fw),
+            "gain": gain,
+            "xy": r["xy"],
+            "cc0": compute_cc0(look, white_fw, cct_fw),
+        }
+
+    if spec in PRESET_NAMES:
+        awb_obj = awb or M10rAwb()
+        xy = awb_obj.preset(spec)
+        g = awb_obj.gains_at(*xy)
+        neutral = np.array([256.0 / g[0], 1.0, 256.0 / g[2]], dtype=np.float64)
+        white_fw, cct_fw = fw.white_of_neutral(neutral)
+        _, duv_fw = cct_duv(white_fw)
+        return {
+            "mode": spec,
+            "white_scene": white_scene,
+            "cct_scene": float(cct_scene),
+            "duv_scene": float(duv_scene),
+            "white_fw": white_fw,
+            "cct_fw": float(cct_fw),
+            "duv_fw": float(duv_fw),
+            "gain": 1.0 / neutral,
+            "xy": xy,
+            "cc0": compute_cc0(look, white_fw, cct_fw),
+        }
+
+    if "," not in spec and (spec.endswith("k") or spec.replace(".", "", 1).isdigit()):
+        awb_obj = awb or M10rAwb()
+        k_val = float(spec[:-1] if spec.endswith("k") else spec)
+        xy = awb_obj.kelvin(k_val)
+        g = awb_obj.gains_at(*xy)
+        neutral = np.array([256.0 / g[0], 1.0, 256.0 / g[2]], dtype=np.float64)
+        white_fw, cct_fw = fw.white_of_neutral(neutral)
+        _, duv_fw = cct_duv(white_fw)
+        return {
+            "mode": f"{int(round(k_val))}K",
+            "white_scene": white_scene,
+            "cct_scene": float(cct_scene),
+            "duv_scene": float(duv_scene),
+            "white_fw": white_fw,
+            "cct_fw": float(cct_fw),
+            "duv_fw": float(duv_fw),
+            "gain": 1.0 / neutral,
+            "xy": xy,
+            "cc0": compute_cc0(look, white_fw, cct_fw),
+        }
+
+    mode, cct_in, duv_in = parse_wb_cct_duv(wb_spec)
     if mode == "camera":
-        white_scene, cct_scene = src.white_of_neutral(src_neutral)
-        _, duv_scene = cct_duv(white_scene)
         n_m10r, _ = adobe.neutral_of_white(white_scene)
         gain = 1.0 / n_m10r
         white_fw, cct_fw = fw.white_of_neutral(n_m10r)
@@ -107,9 +199,6 @@ def solve_wb(src: DcpProfile, src_neutral: np.ndarray, wb_spec: str, look: dict)
         asn_g1, cct_fw = fw.neutral_of_white(white_fw)
         _, duv_fw = cct_duv(white_fw)
         gain = 1.0 / asn_g1
-        # The bridge always takes the scene light, estimated by the source's as-shot white; a set CCT only chooses gain and CC0.
-        white_scene, cct_scene = src.white_of_neutral(src_neutral)
-        _, duv_scene = cct_duv(white_scene)
         label = f"{int(round(cct_in))}K" if abs(duv_in) < 1e-6 else f"{int(round(cct_in))}K,{duv_in:+.4f}"
 
     return {

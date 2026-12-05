@@ -37,6 +37,7 @@ ADOBE_TO_XYZ = np.array([
 SRGB_TO_P3 = np.linalg.inv(P3_TO_XYZ) @ SRGB_TO_XYZ
 SRGB_TO_ADOBE = np.linalg.inv(ADOBE_TO_XYZ) @ SRGB_TO_XYZ
 ADOBE_GAMMA = 563.0 / 256.0
+ACR3_GREY_IN = 0.0941414  # Adobe reference linear level mapped to 18% display grey by ACR3 default tone curve
 
 # DNG CalibrationIlluminant code -> CCT
 ILLUM_T = {17: 2856.0, 21: 6504.0, 19: 6774.0, 20: 5503.0, 23: 5003.0, 24: 3200.0, 18: 4874.0, 22: 7504.0}

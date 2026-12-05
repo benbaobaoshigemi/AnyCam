@@ -1,9 +1,11 @@
-"""Same-calibrator dual-DCP bridge: source Adobe Standard -> linear ProPhoto D50 -> target Adobe Standard raw.
+"""Same-calibrator dual-DCP bridge: RealSensor RAW -> linear ProPhoto D50 -> VirtualSensor RAW.
 
-Both ends are Adobe Standard profiles meeting at one scene white: the source ForwardMatrix +
-HueSatMap map the frame into ProPhoto D50, the target HueSatMap + ForwardMatrix are inverted
-back into target camera raw. ProfileToneCurve is never used.
+Both ends are Adobe Standard profiles meeting at one scene white: the RealSensor ForwardMatrix +
+HueSatMap map the frame into ProPhoto D50, and the target HueSatMap + ForwardMatrix are inverted
+into the VirtualSensor RAW. ProfileToneCurve is never used.
 """
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 
@@ -11,13 +13,40 @@ from .dcp import DcpProfile
 from .gpu import apply_hsm_t, as_t, build_inv_hsm_t, inverse_hsm_t
 
 
+@dataclass(frozen=True)
+class RealSensor:
+    """Physical source camera sensor described by its Adobe Standard profile and shot metadata."""
+
+    profile: DcpProfile
+    neutral: np.ndarray | None = None
+    base_ev: float = 0.0
+    name: str = ""
+
+
+@dataclass(frozen=True)
+class VirtualSensor:
+    """Target virtual sensor synthesized from a RealSensor RAW via DualDcpBridge."""
+
+    profile: DcpProfile
+    name: str = ""
+    baseline_ev: float = 0.0
+    white_level: float = 1.0
+
+
 class DualDcpBridge:
-    def __init__(self, src: DcpProfile, dst: DcpProfile, white_xyz: np.ndarray, k: float,
-                 use_hsm: bool, dev: torch.device, inverse: str = "table", rounds: int = 24):
+    """Transforms linear RealSensor RAW into VirtualSensor RAW through ProPhoto D50."""
+
+    def __init__(self, src: DcpProfile | RealSensor, dst: DcpProfile | VirtualSensor,
+                 white_xyz: np.ndarray, k: float, use_hsm: bool, dev: torch.device,
+                 inverse: str = "table", rounds: int = 24):
         """inverse='table' uses the precomputed inverse HueSatMap (full frames);
-        inverse='iterate' runs `rounds` plain fixed-point steps (M9 AWB loop)."""
-        m_to_pp, src_hsm, self.src_srgb = src.to_scene_params(white_xyz)
-        m_from_pp, dst_hsm, _ = dst.from_scene_params(white_xyz)
+        inverse='iterate' runs `rounds` plain fixed-point steps (AWB window sampling)."""
+        src_prof = src.profile if isinstance(src, RealSensor) else src
+        dst_prof = dst.profile if isinstance(dst, VirtualSensor) else dst
+        self.real_sensor = src if isinstance(src, RealSensor) else RealSensor(src_prof, name=src_prof.name)
+        self.virtual_sensor = dst if isinstance(dst, VirtualSensor) else VirtualSensor(dst_prof, name=dst_prof.name)
+        m_to_pp, src_hsm, self.src_srgb = src_prof.to_scene_params(white_xyz)
+        m_from_pp, dst_hsm, _ = dst_prof.from_scene_params(white_xyz)
         self.m_to_pp_t = as_t(m_to_pp, dev).T.contiguous()
         self.m_from_pp_t = as_t(m_from_pp, dev).T.contiguous()
         self.src_hsm_t = as_t(src_hsm, dev) if (use_hsm and src_hsm is not None) else None
@@ -27,7 +56,7 @@ class DualDcpBridge:
         self.k = float(k)
 
     def __call__(self, c: torch.Tensor) -> torch.Tensor:
-        """Source camera RGB (N, 3) -> target camera raw (N, 3), exposure-bridged by k (not yet white balanced)."""
+        """RealSensor camera RGB (N, 3) -> VirtualSensor RAW (N, 3), exposure-bridged by k (not yet white balanced)."""
         pp = torch.clamp(c @ self.m_to_pp_t, min=0.0)
         if self.src_hsm_t is not None:
             pp = apply_hsm_t(pp, self.src_hsm_t, srgb_encoded=self.src_srgb)

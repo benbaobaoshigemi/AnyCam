@@ -1,5 +1,8 @@
 """RAW decoding: linear sensor-oriented demosaic, exposure baseline and EXIF metering metadata."""
+import hashlib
 import io
+import json
+import os
 import math
 import struct
 from contextlib import nullcontext
@@ -96,9 +99,55 @@ def _read_metadata(raw_path: Path, raw_obj) -> tuple[float, float | None, float 
     return base_ev, ev100, iso_val
 
 
-def load_raw(raw_path: Path, half_size: bool = False) -> RawFrame:
-    """Linear demosaic in sensor orientation; never uses LibRaw or RAW-embedded colour matrices."""
+CACHE_LIMIT = 8 << 30                    # bytes kept in the decode cache; the least recently used go first
+
+
+def _cache_dir() -> Path:
+    return Path(os.environ.get("ANYCAM_CACHE_DIR") or Path.home() / ".cache" / "anycam" / "raw")
+
+
+def _cache_key(raw_path: Path, half_size: bool) -> str:
+    """The file (path, size, time) and the decoder: this module's source, LibRaw's version."""
+    st = raw_path.stat()
+    h = hashlib.sha1(f"{raw_path.resolve()}|{st.st_size}|{st.st_mtime_ns}|{half_size}|{rawpy.libraw_version}".encode())
+    h.update(Path(__file__).read_bytes())
+    return h.hexdigest()
+
+
+def load_raw(raw_path: Path, half_size: bool = False, cache: bool = True) -> RawFrame:
+    """Linear demosaic in sensor orientation. LibRaw (rawpy) decodes and demosaics (AHD) only: camera RGB, white balance
+    1/1/1, linear, no automatic brightness; no colour of LibRaw or of the RAW's embedded matrices is used.
+
+    cache: keep the decode (16-bit, bit for bit what the decode gives) and reuse it while the file and this module are unchanged.
+    """
     raw_path = Path(raw_path)
+    if cache:
+        d = _cache_dir(); f = d / (_cache_key(raw_path, half_size) + ".npz")
+        if f.exists():
+            try:
+                z = np.load(f)
+                os.utime(f)
+                m = json.loads(str(z["meta"]))
+                return RawFrame(z["u16"].astype(np.float32) / 65535.0, np.array(m["wb"]), np.array(m["neutral"]), m["flip"],
+                                m["raf_dr"], m["base_ev"], m["ev100"], m["iso"])
+            except Exception:
+                f.unlink(missing_ok=True)
+        fr, u16 = _decode(raw_path, half_size)
+        d.mkdir(parents=True, exist_ok=True)
+        meta = dict(wb=fr.wb.tolist(), neutral=fr.neutral.tolist(), flip=fr.flip, raf_dr=fr.raf_dr_ev, base_ev=fr.dng_baseline_ev, ev100=fr.ev100, iso=fr.iso)
+        tmp = f.with_suffix(".tmp.npz")
+        np.savez(tmp, u16=u16, meta=json.dumps(meta)); os.replace(tmp, f)
+        files = sorted(d.glob("*.npz"), key=lambda q: q.stat().st_mtime, reverse=True)
+        total = 0
+        for q in files:
+            total += q.stat().st_size
+            if total > CACHE_LIMIT and q != f:
+                q.unlink(missing_ok=True)
+        return fr
+    return _decode(raw_path, half_size)[0]
+
+
+def _decode(raw_path: Path, half_size: bool) -> tuple[RawFrame, np.ndarray]:
     with rawpy.imread(str(raw_path)) as raw:
         wb = np.array(raw.camera_whitebalance[:3], dtype=np.float64)
         neutral = float(wb[1]) / np.maximum(wb, 1e-9)
@@ -123,7 +172,7 @@ def load_raw(raw_path: Path, half_size: bool = False) -> RawFrame:
                 user_flip=0,
             )
     cam_rgb = u16.astype(np.float32) / 65535.0
-    return RawFrame(cam_rgb, wb, neutral, flip, raf_dr, 0.0 if is_raf else dng_base_ev, ev100, iso_val)
+    return RawFrame(cam_rgb, wb, neutral, flip, raf_dr, 0.0 if is_raf else dng_base_ev, ev100, iso_val), u16
 
 
 def orient_np(img: np.ndarray, flip: int) -> np.ndarray:

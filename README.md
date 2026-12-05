@@ -1,54 +1,52 @@
 # AnyCam
 
-AnyCam 是一种把相机的机内色彩「移植」到别的相机上的方法：拿到一台相机的成像管线后，就能让任何一台相机——包括手机——拍下的 RAW，由这条管线原汁原味地冲洗出来。
+AnyCam 是一种通过**虚拟传感器（VirtualSensor）**把相机或胶片管线「移植」到任何拍摄设备上的方法：拿到一条目标机内管线后，用同源双 DCP 对消把你手里相机（`RealSensor`）拍下的 RAW 换算为目标机传感器（`VirtualSensor`）在同一束光下应得的 RAW，再交由目标管线原汁原味地完成显影；对按公开色彩空间或光谱物理建模的后端，则用单 DCP 只取校正送入校准好的虚拟场景空间。
 
-## 这个方法解决的问题
+## 核心模型：RealSensor → DualDcpBridge → VirtualSensor
 
-一台相机的机内色彩不是一张滤镜，而是一整条为自己传感器写好的管线：白平衡怎么判、矩阵怎么调、影调和饱和度怎么走，每一步都对着那块传感器的读数调过。把别的相机的照片套上同名滤镜，得到的从来不是那台相机的颜色。
+```
+RealSensor RAW ─ 解马赛克 ─ [降噪] ─ [虚拟镜头散景] ─ DualDcpBridge ─ VirtualSensor RAW ─ 目标管线 ─ 成片
+```
 
-AnyCam 不去模仿结果，而是替这条管线准备它认得的输入：先把你的 RAW 换算成「那台相机站在同一个位置、同一束光下会拍到的 RAW」，再交给管线本身——它自己的白平衡、自己的色彩、自己的影调。
+- **物理传感器（`RealSensor`）**：实际拍下 RAW 的机身与镜头。
+- **虚拟镜头（Virtual Lens）**：`--bokeh-lens`，在进入色彩管线前的线性光上模拟目标镜头的景深、口径蚀与光斑散景。
+- **虚拟传感器（`VirtualSensor`）**：`DualDcpBridge` 把 `RealSensor` 的线性 RAW 经 ProPhoto D50 连接空间对消为目标相机（`VirtualSensor`）的未白平衡 RAW（如虚拟 M9 CCD、虚拟 X2D II 100C 等），再交由其自身的 AWB、色彩矩阵与影调管线处理；单 DCP 路径（ARRI / FotuFilm）则直接进入严格标定的 ProPhoto D50 虚拟参考场景。
 
-## 已经做成的例子
+## 已经接入的虚拟传感器与后端
 
-仓库里附带了几条用这个方法接上的管线，作为示范：
+- **富士 X100VI（`fuji`）**：全部 20 种胶片模拟，连同 48 µm 尺度不变颗粒。
+- **徕卡 M9（`m9`）**：虚拟 M9 CCD 色彩与黑白、自动白平衡（含预设与 63 档色温），以及软肩限幅／HDR 动态范围扩展（`--enhance`）。
+- **徕卡 M10-R（`m10r`）**：虚拟 M10-R 传感器、3×3 对比度／饱和度与黑白，以及 M10-R 自动白平衡（`--wb auto`、预设、63 档色温）。
+- **徕卡 M (Typ 240)（`m240p`）**：虚拟 M240 传感器、标准／鲜艳／自然（柔和）胶片模式与黑白、机身自动白平衡与预设／63 档色温，以及软肩／Display P3 宽色域增强（`--enhance`）。
+- **哈苏 X2D II 100C HNCS（`x2d`）**：虚拟 X2D II 100C 传感器，走 Phocus HNCS 2D 色彩映射（含近中性与暗部去饱和）、HDR 胶片曲线与预设渐变，支持 SDR 与 HLG HDR 输出。
+- **OPPO Find X9 Ultra 大师模式（`oppo`）**：23 mm 主摄矩阵与编码曲线、场景自适应 6 槽 LMT（含 X8U / X7U）、四维风格调节、HDRTransform（Ultra HDR 增益图与 HLG 直出）。
+- **FotuFilm 光谱胶片（`film`）**：44 种胶片档案（彩色负片、电影卷、反转片、黑白、拍立得）、暗房印片／底片扫描／数字参考链路、迫冲／过期／滤镜／互易律／BLEACH 等暗房控制，及 GPU 物理光晕（三高斯基底散射 + 高光补偿）与泊松团簇胶片颗粒。
+- **ARRI LogC3（`arri`）**：单 DCP 转移至 ARRI LogC3 EI 800（AWG3），接 ARRI Look Library 与 SDR / PQ HDR 输出。
 
-- **富士 X100VI**：全部 20 种胶片模拟，连同颗粒。
-- **徕卡 M9**：这台 CCD 机身的色彩与黑白，以及它自己的自动白平衡。
-- **徕卡 M10-R**：对比度、饱和度的各档与黑白。
-- **徕卡 M (Typ 240)**：三种胶片模式，以及它自己的自动白平衡。
-- **OPPO Find X9 Ultra 大师模式**：23 mm 主摄色彩矩阵与编码曲线、场景自适应 6 槽 LMT、影调／饱和度／冷暖／青品调节、HDRTransform（含 Ultra HDR 增益图与 HLG 直出）。
-- **ARRI LogC3**：没有「目标相机」时的另一种接法——把画面送进 ARRI 电影机的 LogC3，再套 ARRI 的风格与显示变换，可出 SDR 或 HDR。
+## 三个原则
 
-同样的方法可以接上更多相机，只要拿得到那台相机的成像管线和它的 Adobe Standard 配置文件。
+1. **同一位翻译，正译一次、反译一次**：`RealSensor` 与 `VirtualSensor` 均使用 Adobe Standard 配置文件在 ProPhoto D50 对接，Adobe 自身审美处理在正逆两步相消，只留真实传感器差异。
+2. **光是光，白平衡是白平衡**：对接白点永远取 `RealSensor` 记录的现场光源；`--wb` 只决定 `VirtualSensor` 自身的白平衡增益与性格。
+3. **没有第二台相机时，只取校正**：ARRI LogC3 与 FotuFilm 只取 Adobe Standard 的校正部分（ForwardMatrix + HueSatMap），不引入 LookTable 观感层。
 
-## 三个设计
+## 文档
 
-**同一位翻译，正译一次、反译一次。** 换算 RAW 需要一个公共的「中转语言」，而任何中转都带着做它的人的口味。AnyCam 让源相机和目标相机都用 Adobe 为它们各自做的 Adobe Standard 配置文件，一个正向、一个反向：Adobe 的口味在去程加上、回程去掉，留下的只是两块传感器之间真实的差别。
+- `docs/双DCP对消变换.md`：`RealSensor → VirtualSensor` 对消原理与成立条件。
+- `docs/单DCP转移变换.md`：单程校正与连接空间定义。
+- `docs/散景.md`：`--bokeh` 虚拟镜头散景原理。
 
-**光是光，白平衡是白平衡。** 换算时用的是拍摄现场的光——由真正站在现场的那台相机记录下来。目标相机的白平衡在换算好的画面上自己做判断，偏暖偏冷都是它的性格，不反过来改写现场。
-
-**没有第二台相机时，只取校正。** ARRI LogC3 这样的公开空间没有「目标相机」可以对消，这时只用 Adobe Standard 里纯校正的那部分把画面送过去，观感层一概不取，到了那边再由 ARRI 自己的 LUT 接手。
-
-## 想了解更多
-
-- `docs/双DCP对消变换.md`：相机之间换算 RAW 的原理、成立条件与示例。
-- `docs/单DCP转移变换.md`：为什么 Adobe Standard 可以单独信任，以及送进公开色彩空间的方法。
-- `docs/散景.md`：`--bokeh`，用 Depth Pro 2 的深度在线性光上做渐进景深、口径蚀与光斑。
-
-仓库不附带任何厂商原始文件或 Adobe 文件，所需的 Adobe 配置文件在你本机读取。`assets/` 里的数据全都是魔法小天使半夜告诉我的。
+仓库不附带任何厂商原始文件或 Adobe 配置文件数据；所需的 Adobe Standard `.dcp` 在你本机运行时读取。
 
 ## 使用
 
-最省事的方法：**让你的 AI 助手阅读仓库里的 `FORAGENT.md`，由它帮你装好环境、找到配置文件、跑出第一张图。**
+最省事的方法：**让 AI 助手阅读 `FORAGENT.md`，帮你配置环境并定位配置文件。**
 
-自己动手的话，大致是三步：
-
-1. 装 Python 3.10 以上和 PyTorch（有 NVIDIA 显卡就装 CUDA 版），在仓库目录运行 `pip install -e .`；
-2. 装免费的 Adobe DNG Converter，它会带来所需的 Adobe Standard 配置文件；
-3. 找到拍这张 RAW 的相机的配置文件，然后：
+快速示例：
 
 ```bash
-python run_anycam.py m240p --raw 你的照片.dng --dcp "你的相机 Adobe Standard.dcp" --wb auto --out out.jpg
+python run_anycam.py m10r  --raw 你的照片.dng --dcp "你的相机 Adobe Standard.dcp" --wb auto --out out_m10r.jpg
+python run_anycam.py x2d   --raw 你的照片.dng --dcp "你的相机 Adobe Standard.dcp" --look standard --out out_x2d.jpg
+python run_anycam.py film  --raw 你的照片.dng --dcp "你的相机 Adobe Standard.dcp" --film portra400 --out out_film.jpg
 ```
 
-把 `m240p` 换成 `fuji`、`m9`、`m10r`、`oppo` 或 `arri` 就是别的相机；每台相机的全部选项见 `python run_anycam.py <子命令> --help`。
+查看全部选项见 `python run_anycam.py <子命令> --help`。

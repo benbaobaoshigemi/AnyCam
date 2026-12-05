@@ -1,3 +1,3 @@
-"""AnyCam: GPU camera colour engines (Fujifilm X100VI, Leica M9 / M10-R / M (Typ 240)) for any RAW + Adobe Standard DCP."""
+"""AnyCam: GPU camera and film engines on VirtualSensor (DualDcpBridge RealSensor -> VirtualSensor) & Single-DCP scene."""
 
-__version__ = "1.1.0"
+__version__ = "1.4.0"
