@@ -51,3 +51,7 @@ python run_anycam.py film  --raw 你的照片.dng --dcp "你的相机 Adobe Stan
 ```
 
 查看全部选项见 `python run_anycam.py <子命令> --help`。
+
+## 许可
+
+本项目以 [GNU GPL v3.0 或更高版本](LICENSE) 授权（GPL-3.0-or-later）。

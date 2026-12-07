@@ -7,6 +7,8 @@ name = "anycam"
 version = "1.4.0"
 description = "GPU camera & film engines via RealSensor -> VirtualSensor bridge (X100VI, Leica M9 / M10-R / M240, Hasselblad X2D HNCS, FotuFilm, ARRI LogC3, OPPO Master)"
 requires-python = ">=3.10"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
 dependencies = ["numpy", "torch", "rawpy", "tifffile", "pillow", "threadpoolctl"]
 
 [project.scripts]
