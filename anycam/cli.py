@@ -1,4 +1,4 @@
-"""AnyCam command line: anycam {fuji,m9,m10r,m240p,x2d,film,arri,oppo} --raw RAW --dcp DCP [options]."""
+"""AnyCam command line: anycam {fuji,m9,m10r,m240p,x2d,film,arri,llog,oppo} --raw RAW --dcp DCP [options]."""
 import argparse
 import time
 from pathlib import Path
@@ -52,9 +52,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = argparse.ArgumentParser(
         prog="anycam",
-        description="AnyCam: GPU camera & film engines via RealSensor -> VirtualSensor bridge (X100VI, Leica M9 / M10-R / M240, Hasselblad X2D HNCS, FotuFilm, ARRI LogC3, OPPO Master).",
+        description="AnyCam: GPU camera & film engines via RealSensor -> VirtualSensor bridge (X100VI, Leica M9 / M10-R / M240, Hasselblad X2D HNCS, FotuFilm, ARRI LogC3, Leica L-Log, OPPO Master).",
     )
-    sub = p.add_subparsers(dest="engine", required=True, metavar="{fuji,m9,m10r,m240p,x2d,film,arri,oppo}")
+    sub = p.add_subparsers(dest="engine", required=True, metavar="{fuji,m9,m10r,m240p,x2d,film,arri,llog,oppo}")
 
     f = sub.add_parser("fuji", help="Virtual Fujifilm X100VI sensor: 20 film simulations + film grain")
     _common(f, raw_required=False)
@@ -166,6 +166,16 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--list-looks", action="store_true", help="List the Look Library and exit")
     g.add_argument("--display", choices=["sdr", "hdr"], default="sdr",
                    help="sdr: K1S1 Rec.709 -> --out-space; hdr: PQ 2000 nit P3 D65, 16-bit PNG with cICP (default: sdr)")
+
+    l = sub.add_parser("llog", help="Virtual colorimetric scene -> Leica L-Log (BT.2020) + L-Log 3D LUT -> Rec.709")
+    _common(l, raw_required=False)
+    g = l.add_argument_group("Leica L-Log")
+    g.add_argument("--llog-dir", type=Path, default=None,
+                   help="Folder containing L-Log .CUBE/.cube files (default: $ANYCAM_LLOG_DIR)")
+    g.add_argument("--look", default="pure", help="Look name, e.g. pure or cine (default: pure); see --list-looks")
+    g.add_argument("--lut", type=Path, default=None, help="Explicit path to an L-Log-to-Rec.709 .CUBE/.cube file (overrides --look)")
+    g.add_argument("--size", type=int, choices=[33, 65], default=65, help="Preferred LUT grid size when resolving --look (default: 65)")
+    g.add_argument("--list-looks", action="store_true", help="List available LUTs in --llog-dir and exit")
 
     o = sub.add_parser("oppo", help="Virtual OPPO Find X9 Ultra Master sensor + HDRTransform GainMap (Ultra HDR)")
     _common(o, default_out_space=None)
@@ -350,6 +360,19 @@ def run_arri(args, frame, dev):
     return out, desc, f"arri_{args.look or 'k1s1'}_{args.display}"
 
 
+def run_llog(args, frame, dev):
+    from .engines import llog
+
+    lut_path = llog.find_lut(args.llog_dir, args.look, args.size, args.lut)
+    src = DcpProfile(args.dcp)
+    k = llog.exposure(frame, src, args.ev)
+    out, info = llog.render(frame.cam_rgb, src, frame.neutral, k, lut_path=lut_path,
+                            use_hsm=not args.no_hsm, out_space=args.out_space, device=args.device)
+    out = orient_np(out, frame.flip)
+    desc = f"lut={lut_path.stem} k={k:.3f} CCT={info['cct']:.0f}K"
+    return out, desc, f"llog_{lut_path.stem}"
+
+
 def run_oppo(args, frame, dev):
     from .engines import oppo
 
@@ -371,7 +394,7 @@ def run_oppo(args, frame, dev):
 
 RUNNERS = {
     "fuji": run_fuji, "m9": run_m9, "m10r": run_m10r, "m240p": run_m240p,
-    "x2d": run_x2d, "film": run_film, "arri": run_arri, "oppo": run_oppo,
+    "x2d": run_x2d, "film": run_film, "arri": run_arri, "llog": run_llog, "oppo": run_oppo,
 }
 
 
@@ -429,6 +452,15 @@ def main(argv=None) -> int:
             parser.error("arri: --raw and --dcp are required (unless --list-looks)")
         if args.display == "hdr" and args.out_space != "srgb":
             parser.error("arri: --out-space applies to --display sdr only (HDR is PQ P3 D65)")
+
+    if args.engine == "llog":
+        if args.list_looks:
+            from .engines import llog
+            for name in llog.list_looks(llog.llog_dir(args.llog_dir)):
+                print(name)
+            return 0
+        if not args.raw or not args.dcp:
+            parser.error("llog: --raw and --dcp are required (unless --list-looks)")
 
     if args.engine == "oppo":
         if args.display is None:

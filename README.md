@@ -23,6 +23,7 @@ RealSensor RAW ─ 解马赛克 ─ [降噪／可选散景] ─ DualDcpBridge �
 - **OPPO Find X9 Ultra 大师模式（`oppo`）**：23 mm 主摄矩阵与编码曲线、场景自适应 6 槽 LMT（含 X8U / X7U）、四维风格调节、HDRTransform（Ultra HDR 增益图与 HLG 直出）。
 - **FotuFilm 光谱胶片（`film`）**：44 种胶片档案（彩色负片、电影卷、反转片、黑白、拍立得）、暗房印片／底片扫描／数字参考链路、迫冲／过期／滤镜／互易律／BLEACH 等暗房控制，及 GPU 物理光晕（三高斯基底散射 + 高光补偿）与泊松团簇胶片颗粒。
 - **ARRI LogC3（`arri`）**：单 DCP 转移至 ARRI LogC3 EI 800（AWG3），接 ARRI Look Library 与 SDR / PQ HDR 输出。
+- **徕卡 L-Log（`llog`）**：单 DCP 转移至 ITU-R BT.2020 / Leica L-Log，接 L-Log `.cube` 3D LUT（BT.1886 Rec.709 输出）。
 
 ## 三个原则
 

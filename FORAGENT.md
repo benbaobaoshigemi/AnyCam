@@ -56,6 +56,7 @@ AnyCam 不附带任何 Adobe 文件。每个引擎都需要两份 Adobe Standard
 | `oppo` | `OPPO Find X9 Ultra wide camera 23mm f1.5 Adobe Standard.dcp` |
 | `film` | 不需要（只用 `RealSensor` 源配置文件进入 ProPhoto D50） |
 | `arri` | 不需要（只用 `RealSensor` 源配置文件进入 ProPhoto D50） |
+| `llog` | 不需要（只用 `RealSensor` 源配置文件进入 ProPhoto D50） |
 
 获取方式：安装免费的 **Adobe DNG Converter**（https://helpx.adobe.com/camera-raw/using/adobe-dng-converter.html），或 Lightroom / Camera Raw。X100VI 的配置文件需要 2024 年以后的版本。安装后配置文件位于：
 
@@ -126,7 +127,11 @@ python run_anycam.py oppo  --raw X.dng --dcp S.dcp --out out.jpg
 
 然后设环境变量 `ANYCAM_ARRI_DIR=<目录>`（或每次加 `--arri-dir <目录>`）。核对：`python run_anycam.py arri --list-looks` 能列出风格编号。
 
-## 6 常见问题
+## 6 Leica L-Log 引擎（可选）
+
+`llog` 子命令需要外部 L-Log-to-Rec.709 `.CUBE` / `.cube` 文件，不随仓库分发。将文件放进一个目录后设 `ANYCAM_LLOG_DIR=<目录>`（或传 `--llog-dir <目录>`），用 `--look <名>`（或直接 `--lut <文件路径>`）指定 LUT；核对：`python run_anycam.py llog --list-looks`。
+
+## 7 常见问题
 
 | 现象 | 原因与处理 |
 |---|---|
@@ -137,6 +142,6 @@ python run_anycam.py oppo  --raw X.dng --dcp S.dcp --out out.jpg
 | 富士 RAF 解码慢 | X-Trans 解码按单线程运行，以保证结果可重复，属正常 |
 | rawpy 安装失败 | 当前 Python 版本没有 rawpy 的预编译包：换一个 rawpy 提供预编译包的 Python 版本重建环境 |
 
-## 7 完成的标准
+## 8 完成的标准
 
 用户自己的一张 RAW，用他想要的引擎，不加 `--half-size` 出了全尺寸图，`device=` 符合预期。把出图命令整理成一行留给用户，方便以后直接复用。
