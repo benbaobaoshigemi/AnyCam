@@ -113,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="off (default clip), soft (soft shoulder & gamut fold), gamut (Display P3 wider gamut)")
     g.add_argument("--mono", action="store_true", help="BT.601 Monochrome")
 
-    x = sub.add_parser("x2d", help="Virtual Hasselblad X2D II 100C sensor: HNCS 2D colour map + HDR film curve")
+    x = sub.add_parser("x2d", help="Virtual Hasselblad X2D 100C sensor: HNCS 2D colour map + HDR film curve")
     _common(x, default_out_space="p3")
     g = x.add_argument_group("Hasselblad X2D HNCS")
     g.add_argument("--look", choices=["standard", "saturated", "extra_contrast", "lighten", "old_standard", "reproduction"],
@@ -191,6 +191,13 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--lux", type=float, default=200.0, help="Scene lux index for CCM & >280 chroma blend (default: 200)")
     g.add_argument("--display", choices=["uhdr", "sdr", "hdr"], default=None,
                    help="uhdr: Display P3 JPEG + GainMap (default for .jpg); sdr: --out-space (default for .png/.tif); hdr: 16-bit HLG P3 PNG with cICP")
+
+    z8 = sub.add_parser("nikonz8", help="Virtual Nikon Z8 Picture Controls & .NP3 Flexible Color")
+    _common(z8)
+    g = z8.add_argument_group("Nikon Z8")
+    g.add_argument("--pc", default="standard", help="Built-in or Creative Picture Control (default: standard)")
+    g.add_argument("--np3", type=Path, default=None, help="Path to Nikon Flexible Color .NP3 file (overrides --pc)")
+    g.add_argument("--wb", default="camera", help="camera (RAW WB, default) or <CCT>[K][,<Duv>]")
     return p
 
 
@@ -392,9 +399,28 @@ def run_oppo(args, frame, dev):
     return (out, gm), desc, tag
 
 
+def run_nikonz8(args, frame, dev):
+    from .engines import nikonz8
+
+    src = DcpProfile(args.dcp)
+    look = nikonz8.load_z8_look(dcp_hint=args.dcp)
+    k = nikonz8.exposure(frame, src, args.ev)
+    wb = nikonz8.solve_wb(src, frame.neutral, look, args.wb)
+    out = nikonz8.render(
+        frame.cam_rgb, src, look, wb, k,
+        pc_name=args.pc, np3_path=args.np3,
+        use_hsm=not args.no_hsm, out_space=args.out_space, device=args.device,
+    )
+    out = orient_np(out, frame.flip)
+    pc_tag = args.np3.stem if args.np3 else args.pc
+    desc = f"sensor=Nikon-Z8 pc={pc_tag} wb={wb['mode']} | CCT={wb['cct_scene']:.0f}K"
+    return out, desc, f"nikonz8_{pc_tag}"
+
+
 RUNNERS = {
     "fuji": run_fuji, "m9": run_m9, "m10r": run_m10r, "m240p": run_m240p,
     "x2d": run_x2d, "film": run_film, "arri": run_arri, "llog": run_llog, "oppo": run_oppo,
+    "nikonz8": run_nikonz8,
 }
 
 

@@ -710,8 +710,11 @@ def render(lin: np.ndarray, depth_m: np.ndarray, look: Look, lens: Lens, focus_m
         full = full.contiguous() / white                                                       # 1.0 = sensor clip level
         small = F.interpolate(full, size=(Hw, Ww), mode="area") if scale < 1 else full
         img = _reconstruct_clipped(small, wb)
-        depth = F.interpolate(torch.from_numpy(depth_m.astype(np.float32)).to(dev)[None, None], size=(Hw, Ww),
-                              mode="bilinear", align_corners=False)
+        d0 = torch.from_numpy(depth_m.astype(np.float32)).to(dev)[None, None]
+        if d0.shape[-1] < Ww:                                     # a coarse model map: bicubic in log depth keeps its steps' outlines smoother than bilinear
+            depth = F.interpolate(d0.clamp_min(1e-3).log(), size=(Hw, Ww), mode="bicubic", align_corners=False).exp()
+        else:
+            depth = F.interpolate(d0, size=(Hw, Ww), mode="bilinear", align_corners=False)
         shot = Lens("photo", photo_focal, photo_fnum) if photo_focal and photo_fnum else None
         if shot:                                                  # where the photo itself is sharp: its own focus
             shot_focus = auto_focus_m(depth, img)

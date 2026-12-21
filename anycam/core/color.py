@@ -36,6 +36,8 @@ ADOBE_TO_XYZ = np.array([
 ], dtype=np.float64)
 SRGB_TO_P3 = np.linalg.inv(P3_TO_XYZ) @ SRGB_TO_XYZ
 SRGB_TO_ADOBE = np.linalg.inv(ADOBE_TO_XYZ) @ SRGB_TO_XYZ
+ADOBE_TO_SRGB = np.linalg.inv(SRGB_TO_XYZ) @ ADOBE_TO_XYZ
+ADOBE_TO_P3 = np.linalg.inv(P3_TO_XYZ) @ ADOBE_TO_XYZ
 ADOBE_GAMMA = 563.0 / 256.0
 ACR3_GREY_IN = 0.0941414  # Adobe reference linear level mapped to 18% display grey by ACR3 default tone curve
 

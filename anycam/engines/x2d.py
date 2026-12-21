@@ -1,9 +1,9 @@
-"""Hasselblad X2D II 100C / HNCS engine (PyTorch GPU/CPU).
+"""Hasselblad X2D 100C / HNCS engine (PyTorch GPU/CPU).
 
-RealSensor RAW -> DualDcpBridge -> Virtual X2D II 100C sensor -> Hasselblad RGB
--> BT.601 YCbCr 2D colour map + CColorCorrect near-neutral & shadow desaturation
--> HDR film curve -> CIE L* preset gradation & contrast/saturation -> HighlightStrength
--> Display P3 SDR (C1 luma shoulder + gamut pull) or HLG HDR.
+RealSensor RAW -> DualDcpBridge -> Virtual X2D 100C sensor -> Hasselblad RGB
+-> BT.601 YCbCr 2D colour map + CColorCorrect shadow desaturation
+-> SDR film curve (or HDR film curve + HighlightStrength) -> CIE L* preset gradation & contrast/saturation
+-> Display P3 SDR or HLG HDR.
 """
 import math
 import struct
@@ -33,11 +33,9 @@ HDR_MAX_GAIN = 10000.0 / 203.0
 GAMMA_HASS = 563.0 / 256.0
 HDR_RGB_LIMIT = HDR_MAX_GAIN ** (1.0 / GAMMA_HASS)
 
-# Phocus CColorCorrect near-neutral & shadow desaturation parameters on Hasselblad RGB [0, HDR_MAX_GAIN]
-CC_GRAY_LOW = 0.005
-CC_GRAY_HIGH = 0.07
+# Phocus 4.1.1 CColorCorrect: shadow desaturation on Hasselblad RGB [0, HDR_MAX_GAIN] (gray_w disabled).
 CC_DARK_DROP = 0.123
-CC_DARK_LUMA_LIMIT = 15500.0 / 65535.0
+CC_DARK_LUMA_LIMIT = 5627.459201214812 / 65535.0
 
 XYZ_D50_TO_HASS = np.array([
     [1.768049, -0.490119, -0.260191],
@@ -45,16 +43,14 @@ XYZ_D50_TO_HASS = np.array([
     [0.034066, -0.093962, 1.286342],
 ], dtype=np.float64)
 HASS_TO_XYZ_D50 = np.linalg.inv(XYZ_D50_TO_HASS)
-_KR, _KG, _KB = 0.2989, 0.5866, 0.1145
 RGB_TO_YCC = np.array([
-    [_KR, _KG, _KB],
-    [-_KR / (2.0 * (1.0 - _KB)), -_KG / (2.0 * (1.0 - _KB)), 0.5],
-    [0.5, -_KG / (2.0 * (1.0 - _KR)), -_KB / (2.0 * (1.0 - _KR))],
+    [0.2989, 0.5866, 0.1145],
+    [-0.1687, -0.3312, 0.5],
+    [0.5, -0.4183, -0.0816],
 ], dtype=np.float64)
 YCC_TO_RGB = np.linalg.inv(RGB_TO_YCC)
 _CAT_D50_D65 = BRADFORD_INV @ np.diag((BRADFORD @ XYZ_D65) / (BRADFORD @ XYZ_D50)) @ BRADFORD
 HASS_TO_P3 = np.linalg.inv(P3_TO_XYZ) @ _CAT_D50_D65 @ HASS_TO_XYZ_D50
-P3_LUMA = P3_TO_XYZ[1]
 P3_TO_SRGB = np.linalg.inv([[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]]) @ P3_TO_XYZ
 
 # 31-row Robertson isotherm table {mired, u, v, slope}
@@ -204,6 +200,9 @@ def decode_x2d_bin(path: Path = DEFAULT_X2D_LOOK, dcp_hint: Path | None = None) 
     if p != len(raw):
         raise ValueError(f"Trailing bytes in {path}")
 
+    film_std_f32 = film_std.astype(np.float32)
+    film_old_f32 = film_old.astype(np.float32)
+    film_rep_f32 = film_rep.astype(np.float32)
     hdr_std = _build_hdr_filmcurve(film_std, False, False)
     hdr_old = _build_hdr_filmcurve(film_old, True, False)
     hdr_rep = _build_hdr_filmcurve(film_rep, False, True)
@@ -214,6 +213,7 @@ def decode_x2d_bin(path: Path = DEFAULT_X2D_LOOK, dcp_hint: Path | None = None) 
         "mat_max": mat_max, "tbl_max": tbl_max,
         "phocus_cam_to_xyz": cam_to_xyz,
         "matrices": matrices, "tables": tables, "repro_tables": repro_tables,
+        "film_std": film_std_f32, "film_old": film_old_f32, "film_rep": film_rep_f32,
         "hdr_std": hdr_std, "hdr_old": hdr_old, "hdr_rep": hdr_rep,
         "lighten_grad": lighten_grad,
         "k_std": k_std, "k_old": k_old, "k_rep": k_rep,
@@ -359,30 +359,42 @@ def _apply_hs_t(rgb_hdr_norm: torch.Tensor, strength: float = 50.0, desat: float
     return _hsl2rgb_t(torch.stack([hi[..., 0], s_new, l_new], -1))
 
 
-def _pull_p3_gamut_t(rgb: torch.Tensor, p3_luma_t: torch.Tensor, max_val: float = 1.0) -> torch.Tensor:
-    y = (rgb * p3_luma_t).sum(-1, keepdim=True)
-    mn = rgb.min(-1, keepdim=True).values
-    neg_scale = torch.where(mn < 0.0, y / (y - mn).clamp_min(1e-12), 1.0)
-    rgb = y + (rgb - y) * neg_scale
-    mx = rgb.max(-1, keepdim=True).values
-    hi_scale = torch.where(mx > max_val, (max_val - y).clamp_min(0.0) / (mx - y).clamp_min(1e-12), 1.0)
-    rgb = y + (rgb - y) * hi_scale
-    rgb = torch.where(y <= 0.0, 0.0, torch.where(y >= max_val, max_val, rgb))
-    return rgb.clamp(0.0, max_val)
-
-
 def _hlg_oetf_t(e: torch.Tensor) -> torch.Tensor:
     e = e.clamp_min(0.0)
     return torch.where(e <= 1.0 / 12.0, torch.sqrt(3.0 * e), HLG_A * torch.log((12.0 * e - HLG_B).clamp_min(1e-12)) + HLG_C)
 
 
-def _colormap_t(hass: torch.Tensor, tbl_t: torch.Tensor, rgb_to_ycc_t: torch.Tensor, ycc_to_rgb_t: torch.Tensor,
+def _adjust_t(linear: torch.Tensor, limit: float, grad_t: torch.Tensor | None,
+              sat_scale: float, contrast: float, gamma: float) -> torch.Tensor:
+    has_curve = grad_t is not None or gamma != 1.0 or contrast != 0.0
+    if not has_curve and sat_scale == 1.0:
+        return linear
+    perc = (_fwd_lstar_t(linear) / limit).clamp(0.0, 1.0)
+    if has_curve:
+        x_sc = (perc * limit).clamp(0.0, limit)
+        if grad_t is not None:
+            y_sc = torch.where(x_sc <= 1.0, _eval_1d_t(grad_t, x_sc), x_sc)
+        else:
+            g = torch.pow(x_sc.clamp_min(0.0), 1.0 / gamma)
+            y_sc = g + 0.5 * contrast * _contrast_s6_t(g)
+        curved = (y_sc / limit).clamp(0.0, 1.0)
+        hb = _rgb2hsl_t(perc)
+        hc = _rgb2hsl_t(curved)
+        perc = _hsl2rgb_t(torch.stack([hb[..., 0], hc[..., 1], hc[..., 2]], -1))
+    if sat_scale != 1.0:
+        hsl = _rgb2hsl_t(perc)
+        hsl = torch.stack([hsl[..., 0], (hsl[..., 1] * sat_scale).clamp(0.0, 1.0), hsl[..., 2]], -1)
+        perc = _hsl2rgb_t(hsl)
+    return _inv_lstar_t(perc * limit)
+
+
+def _colormap_t(cam_wb: torch.Tensor, tbl_t: torch.Tensor, cam_to_ycc_t: torch.Tensor, ycc_to_rgb_t: torch.Tensor,
                 gw: int, gh: int, cb_start: float, cr_start: float, div_factor: float) -> torch.Tensor:
-    """2D Hasselblad YCbCr colour map + CColorCorrect near-neutral & shadow desaturation."""
-    rgb = hass.clamp(0.0, HDR_MAX_GAIN)
-    ycc = rgb @ rgb_to_ycc_t.T
+    """2D Hasselblad YCbCr colour map + CColorCorrect shadow desaturation."""
+    rgb = cam_wb.clamp(0.0, HDR_MAX_GAIN)
+    ycc = rgb @ cam_to_ycc_t
     y = ycc[..., 0]
-    ok = y > 1e-6
+    ok = y > 0.0
     safe_y = torch.where(ok, y, 1.0)
     px = (div_factor * ycc[..., 1] / safe_y - cb_start).clamp(0.0, float(gw - 1))
     py = (div_factor * ycc[..., 2] / safe_y - cr_start).clamp(0.0, float(gh - 1))
@@ -394,22 +406,18 @@ def _colormap_t(hass: torch.Tensor, tbl_t: torch.Tensor, rgb_to_ycc_t: torch.Ten
     r1 = tbl_t[y0 + 1, x0] * (1.0 - fx) + tbl_t[y0 + 1, x0 + 1] * fx
     mapped = r0 * (1.0 - fy) + r1 * fy
 
-    mean = rgb.mean(-1)
-    sat = torch.where(mean > 1e-12, (rgb - mean.unsqueeze(-1)).abs().max(-1).values / mean.clamp_min(1e-12), 0.0)
-    gray_w = torch.where(sat < CC_GRAY_HIGH, (sat - CC_GRAY_LOW) / (CC_GRAY_HIGH - CC_GRAY_LOW), 1.0)
     t_dark = (1.0 - y / CC_DARK_LUMA_LIMIT).clamp_min(0.0)
-    dark_w = 1.0 - CC_DARK_DROP * t_dark * t_dark
-    w = torch.minimum(gray_w, dark_w).clamp_min(0.0)
+    w = (1.0 - CC_DARK_DROP * t_dark * t_dark).clamp_min(0.0)
     chroma = mapped * ((y * w).unsqueeze(-1) / div_factor)
-    out = torch.cat([y.unsqueeze(-1), chroma], -1) @ ycc_to_rgb_t.T
-    return torch.where(ok.unsqueeze(-1), out, rgb).clamp(0.0, HDR_MAX_GAIN)
+    out = y.unsqueeze(-1) + chroma @ ycc_to_rgb_t[:, 1:].T
+    return torch.where(ok.unsqueeze(-1), out, 0.0).clamp(0.0, HDR_MAX_GAIN)
 
 
 def render(cam_rgb: np.ndarray, src: DcpProfile, look_data: dict, wb_state: dict, k_scene: float, *,
            look_name: str = "standard", apply_hs: bool | None = None, display: str = "sdr",
            use_hsm: bool = True, out_space: str = "p3", device: str = "auto",
            chunk_pixels: int = 8_000_000) -> np.ndarray:
-    """Render RealSensor RAW -> Virtual X2D II 100C sensor -> HNCS -> Display P3 SDR or HLG HDR."""
+    """Render RealSensor RAW -> Virtual X2D 100C sensor -> HNCS -> Display P3 SDR or HLG HDR."""
     if look_name not in LOOKS:
         raise ValueError(f"x2d: --look must be one of {', '.join(LOOKS)}, got '{look_name}'")
     dev = resolve_device(device)
@@ -418,13 +426,15 @@ def render(cam_rgb: np.ndarray, src: DcpProfile, look_data: dict, wb_state: dict
     tmat = float(np.clip(cct, 2000.0, look_data["mat_max"]))
 
     is_repro = look_name == "reproduction"
+    is_old = look_name == "old_standard"
     tables_src = look_data["repro_tables"] if is_repro else look_data["tables"]
     tbl_np = _interp_anchors(tables_src, ttab)
     mat_phocus = _interp_anchors(look_data["matrices"], tmat)
     cam_to_hass = XYZ_D50_TO_HASS @ mat_phocus
 
-    k_eng = look_data["k_old"] if look_name == "old_standard" else (look_data["k_rep"] if is_repro else look_data["k_std"])
-    hdr_film_np = look_data["hdr_old"] if look_name == "old_standard" else (look_data["hdr_rep"] if is_repro else look_data["hdr_std"])
+    k_eng = look_data["k_old"] if is_old else (look_data["k_rep"] if is_repro else look_data["k_std"])
+    sdr_film_np = look_data["film_old"] if is_old else (look_data["film_rep"] if is_repro else look_data["film_std"])
+    hdr_film_np = look_data["hdr_old"] if is_old else (look_data["hdr_rep"] if is_repro else look_data["hdr_std"])
     sat_scale = 1.10 if look_name == "saturated" else 1.0
     contrast = 0.20 if look_name == "extra_contrast" else 0.0
     gamma = 1.20 if look_name == "extra_contrast" else 1.0
@@ -432,53 +442,35 @@ def render(cam_rgb: np.ndarray, src: DcpProfile, look_data: dict, wb_state: dict
     use_hs = (not is_repro) if apply_hs is None else bool(apply_hs)
 
     bridge = DualDcpBridge(src, look_data["adobe_profile"], wb_state["white_scene"], k_scene, use_hsm, dev)
-    x2d_scale_np = wb_state["gain_x2d"] * (GREY_SCENE / 0.18 * k_eng)
-    post_t = as_t(cam_to_hass @ np.diag(x2d_scale_np), dev).T.contiguous()
+    x2d_scale_t = as_t(wb_state["gain_x2d"] * (GREY_SCENE / 0.18 * k_eng), dev)
+    cam_to_ycc_t = as_t(RGB_TO_YCC @ cam_to_hass, dev).T.contiguous()
     tbl_t = as_t(tbl_np, dev)
+    sdr_film_t = as_t(sdr_film_np, dev)
     hdr_film_t = as_t(hdr_film_np, dev)
     grad_t = as_t(gradation_np, dev) if gradation_np is not None else None
-    rgb_to_ycc_t = as_t(RGB_TO_YCC, dev)
     ycc_to_rgb_t = as_t(YCC_TO_RGB, dev)
     hass_to_p3_t = as_t(HASS_TO_P3, dev).T.contiguous()
-    p3_luma_t = as_t(P3_LUMA, dev)
     p3_to_srgb_t = as_t(P3_TO_SRGB, dev).T.contiguous()
     gw, gh = look_data["gw"], look_data["gh"]
     cb_s, cr_s, div_f = look_data["cb_start"], look_data["cr_start"], look_data["div_factor"]
 
     def fn(c: torch.Tensor) -> torch.Tensor:
         x2d_raw = torch.clamp(bridge(c), min=0.0)
-        hass = _colormap_t(x2d_raw @ post_t, tbl_t, rgb_to_ycc_t, ycc_to_rgb_t, gw, gh, cb_s, cr_s, div_f)
-        hdr_norm = _eval_1d_t(hdr_film_t, hass / HDR_MAX_GAIN)
-        perc = (_fwd_lstar_t(hdr_norm * HDR_MAX_GAIN) / HDR_RGB_LIMIT).clamp(0.0, 1.0)
-        if grad_t is not None or gamma != 1.0 or contrast != 0.0:
-            x_sc = (perc * HDR_RGB_LIMIT).clamp(0.0, HDR_RGB_LIMIT)
-            if grad_t is not None:
-                y_sc = torch.where(x_sc <= 1.0, _eval_1d_t(grad_t, x_sc), x_sc)
-            else:
-                g = torch.pow(x_sc.clamp_min(0.0), 1.0 / gamma)
-                y_sc = g + 0.5 * contrast * _contrast_s6_t(g)
-            curved = (y_sc / HDR_RGB_LIMIT).clamp(0.0, 1.0)
-            hb = _rgb2hsl_t(perc)
-            hc = _rgb2hsl_t(curved)
-            perc = _hsl2rgb_t(torch.stack([hb[..., 0], hc[..., 1], hc[..., 2]], -1))
-        if sat_scale != 1.0:
-            hsl = _rgb2hsl_t(perc)
-            hsl = torch.stack([hsl[..., 0], (hsl[..., 1] * sat_scale).clamp(0.0, 1.0), hsl[..., 2]], -1)
-            perc = _hsl2rgb_t(hsl)
-        lin_hdr = _inv_lstar_t(perc * HDR_RGB_LIMIT) / HDR_MAX_GAIN
-        if use_hs:
-            lin_hdr = _apply_hs_t(lin_hdr)
-        p3_hdr = (lin_hdr * HDR_MAX_GAIN) @ hass_to_p3_t
+        hass = _colormap_t(x2d_raw * x2d_scale_t, tbl_t, cam_to_ycc_t, ycc_to_rgb_t, gw, gh, cb_s, cr_s, div_f)
         if display == "hdr":
-            return _hlg_oetf_t(_pull_p3_gamut_t(p3_hdr, p3_luma_t, HNCS_HDR_PEAK) / HNCS_HDR_PEAK)
-        y = (p3_hdr * p3_luma_t).sum(-1, keepdim=True)
-        mn = p3_hdr.min(-1, keepdim=True).values
-        neg_s = torch.where(mn < 0.0, y / (y - mn).clamp_min(1e-12), 1.0)
-        p3_pos = y + (p3_hdr - y) * neg_s
-        u = (y - 0.35).clamp_min(0.0)
-        r = 1.0 - 0.35
-        y2 = torch.where(y <= 0.35, y.clamp_min(0.0), 0.35 + r * (u / (u + r)))
-        p3_lin = _pull_p3_gamut_t(torch.where(y > 0.0, p3_pos * (y2 / y.clamp_min(1e-12)), 0.0), p3_luma_t, 1.0)
+            hdr_norm = _eval_1d_t(hdr_film_t, hass / HDR_MAX_GAIN)
+            if use_hs:
+                hdr_norm = _apply_hs_t(hdr_norm)
+            hdr_lin = _adjust_t(hdr_norm * HDR_MAX_GAIN, HDR_RGB_LIMIT, grad_t, sat_scale, contrast, gamma)
+            p3_hdr = (hdr_lin @ hass_to_p3_t).clamp(0.0, HNCS_HDR_PEAK)
+            return _hlg_oetf_t(p3_hdr / HNCS_HDR_PEAK)
+        if is_repro:
+            sdr_lin = hass.clamp(0.0, 1.0)
+        else:
+            encoded = _eval_1d_t(sdr_film_t, hass)
+            sdr_lin = torch.pow(encoded.clamp_min(0.0), GAMMA_HASS) if is_old else _inv_lstar_t(encoded)
+        sdr_lin = _adjust_t(sdr_lin, 1.0, grad_t, sat_scale, contrast, gamma)
+        p3_lin = (sdr_lin @ hass_to_p3_t).clamp(0.0, 1.0)
         if out_space == "p3":
             return srgb_oetf_t(p3_lin)
         lin_srgb = torch.clamp(p3_lin @ p3_to_srgb_t, 0.0, 1.0)

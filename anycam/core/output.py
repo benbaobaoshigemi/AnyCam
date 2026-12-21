@@ -10,7 +10,10 @@ import torch
 from PIL import Image
 import tifffile
 
-from .color import ADOBE_GAMMA, ADOBE_TO_XYZ, P3_TO_XYZ, SRGB_TO_ADOBE, SRGB_TO_P3, XYZ_D50, XYZ_D65, cat_bradford
+from .color import (
+    ADOBE_GAMMA, ADOBE_TO_P3, ADOBE_TO_SRGB, ADOBE_TO_XYZ, P3_TO_XYZ,
+    SRGB_TO_ADOBE, SRGB_TO_P3, XYZ_D50, XYZ_D65, cat_bradford,
+)
 from .gpu import as_t
 
 OUT_SPACES = ("srgb", "p3", "adobe")
@@ -32,6 +35,19 @@ def encode_from_srgb_t(enc_srgb: torch.Tensor, out_space: str, dev: torch.device
     if out_space == "adobe":
         lin_dst = torch.clamp(lin_srgb @ as_t(SRGB_TO_ADOBE, dev).T, 0.0, 1.0)
         return lin_dst ** (1.0 / ADOBE_GAMMA)
+    raise ValueError(f"Unsupported out_space '{out_space}'")
+
+
+def encode_from_adobe_t(enc_adobe: torch.Tensor, out_space: str, dev: torch.device) -> torch.Tensor:
+    """Re-encode an Adobe RGB (1998) [0, 1] image into the requested output space."""
+    enc = torch.clamp(enc_adobe, 0.0, 1.0)
+    if out_space == "adobe":
+        return enc
+    lin_adobe = enc ** ADOBE_GAMMA
+    if out_space == "srgb":
+        return srgb_oetf_t(torch.clamp(lin_adobe @ as_t(ADOBE_TO_SRGB, dev).T, 0.0, 1.0))
+    if out_space == "p3":
+        return srgb_oetf_t(torch.clamp(lin_adobe @ as_t(ADOBE_TO_P3, dev).T, 0.0, 1.0))
     raise ValueError(f"Unsupported out_space '{out_space}'")
 
 

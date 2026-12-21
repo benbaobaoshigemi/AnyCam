@@ -209,26 +209,40 @@ def test_x2d_hncs_and_fotufilm() -> None:
         rng.uniform(0.0, 4.0, size=(64, 3)),
     ], axis=0)
     tbl_t = torch.from_numpy(x2d._interp_anchors(look_data["tables"], 5500.0)).to(dev)
+    cam_to_hass = x2d.XYZ_D50_TO_HASS @ x2d._interp_anchors(look_data["matrices"], 5500.0)
+    cam_to_ycc_t = torch.from_numpy((x2d.RGB_TO_YCC @ cam_to_hass).astype(np.float32)).to(dev).T.contiguous()
     cur_cc = x2d._colormap_t(
         torch.from_numpy(samples.astype(np.float32)).to(dev),
         tbl_t,
-        torch.from_numpy(x2d.RGB_TO_YCC.astype(np.float32)).to(dev),
+        cam_to_ycc_t,
         torch.from_numpy(x2d.YCC_TO_RGB.astype(np.float32)).to(dev),
         look_data["gw"], look_data["gh"],
         look_data["cb_start"], look_data["cr_start"], look_data["div_factor"],
     ).cpu().numpy()
     assert np.isfinite(cur_cc).all() and cur_cc.min() >= 0.0 and cur_cc.max() <= x2d.HDR_MAX_GAIN + 1e-5
-    # Near-neutral grey must stay neutral after CColorCorrect
-    assert float(np.max(np.abs(cur_cc[0] - cur_cc[0].mean()))) < 1e-4
+    # Neutral sample stays close to input Hasselblad RGB (no artificial gray_w pull in Phocus 4.1.1)
+    assert float(np.max(np.abs(cur_cc[0] - (samples[0] @ cam_to_hass.T)))) < 1e-3
 
     ref_mc = ANYCAM_ROOT.parents[2] / "项目" / "OmniCam-Muse" / "tools" / "mastercolor"
     if ref_mc.is_dir():
         sys.path.insert(0, str(ref_mc))
         import hncs_engine as E
-        ref_cc = E.Engine(5500)._colormap(samples)
+        ref_eng = E.Engine(5500)
+        ref_cc = ref_eng._colormap(samples)
         err_cc = float(np.max(np.abs(ref_cc - cur_cc)))
         assert err_cc < 2e-5, f"X2D _colormap parity error {err_cc}"
-        extra = f" (ref max_err={err_cc:.2e})"
+        # Also verify SDR & HDR tone paths match hncs_engine.py
+        ref_sdr = ref_eng.render(samples)
+        sdr_enc = x2d._eval_1d_t(torch.from_numpy(look_data["film_std"]).to(dev), torch.from_numpy(cur_cc).to(dev))
+        cur_sdr = (x2d._inv_lstar_t(sdr_enc) @ torch.from_numpy(x2d.HASS_TO_P3.astype(np.float32)).to(dev).T).clamp(0.0, 1.0).cpu().numpy()
+        err_sdr = float(np.max(np.abs(ref_sdr - cur_sdr)))
+        assert err_sdr < 5e-4, f"X2D SDR parity error {err_sdr}"
+        _, ref_hdr_p3 = ref_eng.split(ref_cc / (E.TRANSPORT_SCALE + E.TRANSPORT_SLOPE * ref_cc))
+        cur_hdr_norm = x2d._apply_hs_t(x2d._eval_1d_t(torch.from_numpy(look_data["hdr_std"]).to(dev), torch.from_numpy(cur_cc).to(dev) / x2d.HDR_MAX_GAIN))
+        cur_hdr_p3 = ((cur_hdr_norm * x2d.HDR_MAX_GAIN) @ torch.from_numpy(x2d.HASS_TO_P3.astype(np.float32)).to(dev).T).clamp(0.0, x2d.HNCS_HDR_PEAK).cpu().numpy()
+        err_hdr = float(np.max(np.abs(ref_hdr_p3 - cur_hdr_p3)))
+        assert err_hdr / x2d.HNCS_HDR_PEAK < 5e-4, f"X2D HDR parity error {err_hdr}"
+        extra = f" (ref cc={err_cc:.2e}, sdr={err_sdr:.2e}, hdr={err_hdr:.2e})"
     else:
         extra = " (external ref skipped)"
 
@@ -267,6 +281,35 @@ def test_x2d_hncs_and_fotufilm() -> None:
     print("[PASS] FotuFilm GPU 65^3 LUT, viewing_kelvin check, pure-red halation & Poisson clump grain")
 
 
+def test_nikonz8_engine() -> None:
+    from anycam.engines import nikonz8, nikonz8_np3
+
+    dev = resolve_device("auto")
+    src = DcpProfile(find_adobe_standard(nikonz8.Z8_DCP))
+    look = nikonz8.load_z8_look(dcp_hint=src.path if hasattr(src, "path") else None)
+    neutral = np.array([0.54, 1.0, 0.70])
+    wb = nikonz8.solve_wb(src, neutral, look, "camera")
+    rng = np.random.default_rng(7)
+    img = rng.uniform(0.01, 0.8, size=(16, 16, 3)).astype(np.float32)
+
+    for pc in ("standard", "neutral", "vivid", "monochrome", "dream"):
+        out = nikonz8.render(img, src, look, wb, 1.0, pc_name=pc, device=str(dev))
+        assert out.shape == img.shape and np.isfinite(out).all() and out.min() >= 0.0 and out.max() <= 1.0
+        if pc == "monochrome":
+            assert float(np.max(np.abs(out[..., 0] - out[..., 1]))) < 1e-4
+
+    samples_dir = ANYCAM_ROOT.parents[2] / "实验" / "Nikon-Z8引擎" / "samples"
+    if samples_dir.exists():
+        np3_files = sorted(samples_dir.glob("*.NP3"))
+        assert len(np3_files) == 6
+        for np3_f in np3_files:
+            params = nikonz8_np3.load_np3(np3_f)
+            assert params.name
+            out = nikonz8.render(img, src, look, wb, 1.0, np3_path=np3_f, device=str(dev))
+            assert out.shape == img.shape and np.isfinite(out).all() and out.min() >= 0.0 and out.max() <= 1.0
+    print("[PASS] Nikon Z8 built-in Picture Controls & .NP3 Flexible Color")
+
+
 if __name__ == "__main__":
     test_bridge_srgb_hsm_roundtrip()
     test_unified_exposure_and_icc()
@@ -274,3 +317,4 @@ if __name__ == "__main__":
     test_fuji_highlights_and_midgrey()
     test_m10r_awb_and_leica_engines()
     test_x2d_hncs_and_fotufilm()
+    test_nikonz8_engine()
